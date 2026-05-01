@@ -156,6 +156,13 @@
           <option value="">Текущий Asterisk (.env / без смены учётки)</option>
         </select>
 
+        <label for="lang">Язык разговора</label>
+        <select id="lang" name="lang"></select>
+        <p class="hint" style="margin-top:-0.6rem; margin-bottom:0.9rem;">
+          На этом языке AI будет говорить и распознавать речь. Если собеседник перейдёт на другой язык —
+          AI вежливо вернёт разговор обратно.
+        </p>
+
         <label for="num">Номер телефона</label>
         <input id="num" name="num" type="tel" placeholder="380936501751 или 8888 (эхо)" autocomplete="tel" required />
         <p class="hint" style="margin-top:-0.6rem; margin-bottom:0.9rem;">
@@ -164,11 +171,19 @@
           (например <code>8888</code> — эхо/проверка маршрутизации).
         </p>
 
-        <label for="prompt">Системный промпт (роль, стиль, цель разговора)</label>
-        <textarea id="prompt" name="prompt" placeholder="Ты вежливый менеджер по продажам компании Acme. Говори по-русски, коротко и по делу. Цель — выяснить, нужна ли услуга интернет-телефонии, и записать на демо."></textarea>
+        <label for="prompt">Системный промпт (роль, цель, рамки разговора)</label>
+        <textarea id="prompt" name="prompt" rows="6" placeholder="ROLE: Менеджер Анна из компании Acme.
+ЦЕЛЬ: выяснить интерес к услуге интернет-телефонии и записать на демо в субботу 11:00 или понедельник 14:00.
+ТЕМЫ: только наша услуга, тарифы, демо, контакты. На посторонние темы вежливо возвращай в нашу.
+ВОПРОСЫ: 1) подходит ли время поговорить; 2) сколько у них линий; 3) когда удобно демо.
+СТОП: если просят перезвонить позже — уточни время и попрощайся."></textarea>
+        <p class="hint" style="margin-top:-0.6rem; margin-bottom:0.9rem;">
+          Чем конкретнее и структурнее промпт — тем строже AI следует ему.
+          Короткие промпты модель «дополняет» общими знаниями (может предложить «поговорить о книгах» и т.п.).
+        </p>
 
         <label for="greeting">Приветствие (фраза, которую AI скажет первым)</label>
-        <textarea id="greeting" name="greeting" placeholder="Здравствуйте! Меня зовут Анна, я звоню из компании Acme — есть пара минут?"></textarea>
+        <textarea id="greeting" name="greeting" rows="2" placeholder="Здравствуйте! Меня зовут Анна, я из компании Acme. Есть пара минут — обсудить интернет-телефонию для вашего офиса?"></textarea>
 
         <button type="submit" id="btn">Позвонить</button>
       </form>
@@ -208,6 +223,32 @@
       localStorage.setItem('lastSipProfileId', sipProfileEl.value);
     });
 
+    const langEl = document.getElementById('lang');
+    async function loadLanguages() {
+      const saved = localStorage.getItem('lastLang') || '';
+      try {
+        const r = await fetch('/api/languages');
+        const j = await r.json();
+        langEl.innerHTML = '';
+        for (const l of j.languages || []) {
+          const o = document.createElement('option');
+          o.value = l.code;
+          o.textContent = l.name + ' (' + l.code + ')';
+          langEl.appendChild(o);
+        }
+        const initial = saved || j.default || 'ru';
+        if ([...langEl.options].some((x) => x.value === initial)) {
+          langEl.value = initial;
+        }
+      } catch {
+        langEl.innerHTML = '<option value="ru">Русский (ru)</option>';
+        langEl.value = 'ru';
+      }
+    }
+    langEl.addEventListener('change', () => {
+      localStorage.setItem('lastLang', langEl.value);
+    });
+
     async function refreshSipStatus() {
       try {
         const r = await fetch('/api/sip-status');
@@ -245,6 +286,7 @@
       }
     }
     loadSipProfiles();
+    loadLanguages();
     refreshSipStatus();
     setInterval(refreshSipStatus, 15000);
 
@@ -262,10 +304,12 @@
       const num = document.getElementById('num').value.trim();
       const prompt = document.getElementById('prompt').value.trim();
       const greeting = document.getElementById('greeting').value.trim();
+      const language = (langEl.value || 'ru').trim();
       btn.disabled = true;
       showStatus('info', 'Отправляю запрос на Asterisk…');
       localStorage.setItem('lastPrompt', prompt);
       localStorage.setItem('lastGreeting', greeting);
+      localStorage.setItem('lastLang', language);
 
       try {
         const headers = { 'Content-Type': 'application/json' };
@@ -276,7 +320,8 @@
         const payload = {
           number: num,
           prompt: prompt || undefined,
-          greeting: greeting || undefined
+          greeting: greeting || undefined,
+          language
         };
         if (profileId) payload.profileId = profileId;
 
