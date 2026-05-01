@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+data/sip-profiles.json
+asterisk/pjsip-user/frag.conf
+asterisk/pjsip-user/*.conf
+!asterisk/pjsip-user/.gitkeep
+node_modules/
+recordings/
+*.log
+npm-debug.log*
+.DS_Store
+*.backup-*
+*.bak

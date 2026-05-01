@@ -1,0 +1,88 @@
+services:
+  asterisk:
+    build:
+      context: ./asterisk
+      dockerfile: Dockerfile
+    image: vapi2-asterisk:local
+    container_name: vapi2-asterisk
+    dns:
+      - 8.8.8.8
+      - 8.8.4.4
+    cap_add:
+      - NET_ADMIN
+    ports:
+      - "5060:5060/udp"
+      - "5060:5060/tcp"
+      - "8088:8088/tcp"
+      - "10000-10100:10000-10100/udp"
+    volumes:
+      - ./asterisk/docker-entrypoint.sh:/docker-entrypoint.sh:ro
+      - ./asterisk/render_templates.py:/usr/local/bin/render_templates.py:ro
+      - ./asterisk/pjsip-base.conf:/templates/pjsip-base.conf:ro
+      - ./asterisk/zadarma.fragment.template:/templates/zadarma.fragment.template:ro
+      - ./asterisk/extensions.conf:/etc/asterisk/extensions.conf:ro
+      - ./asterisk/rtp.conf:/etc/asterisk/rtp.conf:ro
+      - ./asterisk/http.conf:/etc/asterisk/http.conf:ro
+      - ./asterisk/ari.conf.template:/templates/ari.conf.template:ro
+      - ./asterisk/logger.conf:/etc/asterisk/logger.conf:ro
+      - ./asterisk/pjsip-user:/etc/asterisk/pjsip-user
+      - ./recordings:/var/spool/asterisk/recording
+    # Переменные SIP/ARI из .env внутри контейнера (не перекрываются случайным системным env Windows).
+    env_file:
+      - .env
+    entrypoint: ["/bin/sh", "/docker-entrypoint.sh"]
+    restart: unless-stopped
+    networks:
+      - voip-net
+
+  ai-server:
+    build:
+      context: .
+      dockerfile: ai-server/Dockerfile
+    container_name: vapi2-ai-server
+    # Чтобы OPENAI_API_KEY и др. брались из .env, а не из системного env Windows (он перекрывает подстановку ${...}).
+    env_file:
+      - .env
+    environment:
+      ARI_URL: http://asterisk:8088
+      ARI_USER: ${ARI_USER:-aiuser}
+      ARI_PASSWORD: ${ARI_PASSWORD:-change-this-ari-secret}
+      AI_RTP_HOST: ${AI_RTP_HOST:-ai-server}
+      RTP_PORT_MIN: ${RTP_PORT_MIN:-12000}
+      RTP_PORT_MAX: ${RTP_PORT_MAX:-12100}
+      HTTP_PORT: ${HTTP_PORT:-8765}
+      OPENAI_REALTIME_MODEL: ${OPENAI_REALTIME_MODEL:-gpt-4o-realtime-preview-2024-12-17}
+      OPENAI_VOICE: ${OPENAI_VOICE:-alloy}
+      OPENAI_TEMPERATURE: ${OPENAI_TEMPERATURE:-0.8}
+      AI_SYSTEM_PROMPT: ${AI_SYSTEM_PROMPT:-}
+      AI_GREETING: ${AI_GREETING:-}
+      VAD_THRESHOLD: ${VAD_THRESHOLD:-0.5}
+      VAD_SILENCE_MS: ${VAD_SILENCE_MS:-600}
+      SIP_LOGIN: ${SIP_LOGIN:-}
+      ZADARMA_SIP_HOST: ${ZADARMA_SIP_HOST:-sip.zadarma.com}
+      OUTBOUND_CALLER_ID: ${OUTBOUND_CALLER_ID:-}
+      WEB_CALL_SECRET: ${WEB_CALL_SECRET:-}
+      PJSIP_TRUNK_ENDPOINT: ${PJSIP_TRUNK_ENDPOINT:-zadarma-endpoint}
+      RECORDINGS_DIR: /app/recordings
+      PJSIP_USER_DIR: /app/pjsip-user
+      ZADARMA_FRAGMENT_TEMPLATE: /app/templates/zadarma.fragment.template
+      ASTERISK_CONTAINER: vapi2-asterisk
+      DATA_DIR: /app/data
+    ports:
+      - "${HTTP_PORT:-8765}:${HTTP_PORT:-8765}/tcp"
+      - "12000-12100:12000-12100/udp"
+    volumes:
+      - ./data:/app/data
+      - ./recordings:/app/recordings
+      - ./asterisk/pjsip-user:/app/pjsip-user
+      - ./asterisk/zadarma.fragment.template:/app/templates/zadarma.fragment.template:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      - asterisk
+    restart: unless-stopped
+    networks:
+      - voip-net
+
+networks:
+  voip-net:
+    driver: bridge

@@ -1,0 +1,1613 @@
+/**
+ * Asterisk ARI + RTP (μ-law) ↔ OpenAI Realtime API bridge.
+ */
+
+require('dotenv').config();
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const dgram = require('dgram');
+const { promisify } = require('util');
+const { execFileSync } = require('child_process');
+
+const WebSocket = require('ws');
+const ariClient = require('ari-client');
+
+const STASIS_APP = 'voice-ai';
+
+/** Outbound web-initiated calls: token -> { instructions: string|null, greeting: string|null, expires: number } */
+const pendingOutbound = new Map();
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of pendingOutbound) {
+    if (v.expires < now) pendingOutbound.delete(k);
+  }
+}, 60000);
+
+const RTP_PT_PCMU = 0;
+const SAMPLE_RATE_TELE = 8000;
+const SAMPLE_RATE_RT = 24000;
+const FRAME_SAMPLES = 160; /* 20 ms @ 8 kHz */
+const OPENAI_FRAME_BYTES_RT = (SAMPLE_RATE_RT / SAMPLE_RATE_TELE) * FRAME_SAMPLES * 2; /* 960 bytes pcm16 @24k */
+
+const RTP_BIND_MIN = Number(process.env.RTP_PORT_MIN || process.env.RTP_PORT || 12000);
+const RTP_BIND_MAX = Number(process.env.RTP_PORT_MAX || 12100);
+const PREBUFFER_MAX = Number(process.env.PREBUFFER_MAX_BYTES || 480000); /* ~10 s ring buffer @24k pcm16 */
+
+const LOG_DEBUG = process.env.LOG_DEBUG === '1';
+
+function log(...args) {
+  console.log(new Date().toISOString(), ...args);
+}
+
+function debug(...args) {
+  if (LOG_DEBUG) console.log(new Date().toISOString(), '[debug]', ...args);
+}
+
+/* ---------------------------- G.711 μ-law ---------------------------- */
+
+const BIAS = 0x84;
+const CLIP = 32635;
+
+function pcm16FromMuLaw(uVal) {
+  uVal = ~uVal & 0xff;
+  const sign = uVal & 0x80;
+  const exponent = (uVal >> 4) & 0x07;
+  const mantissa = uVal & 0x0f;
+  let sample = ((mantissa << 4) + 0x08) << (exponent ? exponent + 3 : 4);
+  sample -= BIAS;
+  return sign ? -sample : sample;
+}
+
+function muLawFromPcm16(sample) {
+  const sign = sample < 0 ? 0x80 : 0;
+  if (sample < 0) sample = -sample;
+  if (sample > CLIP) sample = CLIP;
+  sample += BIAS;
+  let exponent = 7;
+  for (let expMask = 0x4000; (sample & expMask) === 0 && exponent > 0; exponent--) expMask >>= 1;
+  const mantissa = exponent === 0 ? (sample >> 4) & 0x0f : (sample >> (exponent + 3)) & 0x0f;
+  let muLaw = ~(sign | (exponent << 4) | mantissa);
+  return muLaw & 0xff;
+}
+
+function pcm16ChunkFromMuLaw(muBuf) {
+  const out = new Int16Array(muBuf.length);
+  for (let i = 0; i < muBuf.length; i++) out[i] = pcm16FromMuLaw(muBuf[i]);
+  return out;
+}
+
+function muLawFromPcm16Chunk(pcm) {
+  const buf = Buffer.alloc(pcm.length);
+  for (let i = 0; i < pcm.length; i++) buf[i] = muLawFromPcm16(pcm[i]);
+  return buf;
+}
+
+/* --------------------------- Resampling ---------------------------- */
+
+function upsample8kTo24k(pcm8k) {
+  const out = new Int16Array(pcm8k.length * 3);
+  for (let i = 0; i < out.length; i++) {
+    const pos = i / 3;
+    const i0 = Math.floor(pos);
+    const i1 = Math.min(i0 + 1, pcm8k.length - 1);
+    const frac = pos - i0;
+    out[i] = Math.round(pcm8k[i0] * (1 - frac) + pcm8k[i1] * frac);
+  }
+  return out;
+}
+
+function downsample24kTo8k(pcm24k) {
+  const n = Math.floor(pcm24k.length / 3);
+  const out = new Int16Array(n);
+  for (let i = 0; i < n; i++) {
+    const b = i * 3;
+    out[i] = Math.round((pcm24k[b] + pcm24k[b + 1] + pcm24k[b + 2]) / 3);
+  }
+  return out;
+}
+
+function int16ToBufferLE(samples) {
+  const buf = Buffer.alloc(samples.length * 2);
+  for (let i = 0; i < samples.length; i++) buf.writeInt16LE(samples[i], i * 2);
+  return buf;
+}
+
+function bufferLeToInt16(buf) {
+  const n = Math.floor(buf.length / 2);
+  const out = new Int16Array(n);
+  for (let i = 0; i < n; i++) out[i] = buf.readInt16LE(i * 2);
+  return out;
+}
+
+/* ------------------------------ RTP ------------------------------- */
+
+function parseRtp(buf) {
+  if (buf.length < 12) return null;
+  const v = buf[0] >> 6;
+  if (v !== 2) return null;
+  const cc = buf[0] & 0x0f;
+  const pt = buf[1] & 0x7f;
+  const seq = buf.readUInt16BE(2);
+  const ts = buf.readUInt32BE(4);
+  const ssrc = buf.readUInt32BE(8);
+  const off = 12 + cc * 4;
+  if (buf.length <= off) return null;
+  const payload = buf.subarray(off);
+  return { pt, seq, ts, ssrc, payload };
+}
+
+function buildRtpPacket(muPayload, seq, ts, ssrc) {
+  const header = Buffer.alloc(12);
+  header[0] = 0x80;
+  header[1] = RTP_PT_PCMU;
+  header.writeUInt16BE(seq & 0xffff, 2);
+  header.writeUInt32BE(ts >>> 0, 4);
+  header.writeUInt32BE(ssrc >>> 0, 8);
+  return Buffer.concat([header, muPayload]);
+}
+
+/* ---------------------- OpenAI Realtime bridge ---------------------- */
+
+class OpenAiRealtimeSession {
+  constructor({ apiKey, model, instructions, greeting }) {
+    this.apiKey = apiKey;
+    this.model = model;
+    this.instructions = instructions;
+    /** Стартовая фраза, которую AI должен произнести первым (или null = ждать абонента). */
+    this.greeting = greeting || null;
+    this.ws = null;
+    this.ready = false;
+    this.pendingIn24k = Buffer.alloc(0);
+    this.preReadyMic = [];
+    this.onAudioDelta = null;
+    this.onError = null;
+    this.onSpeechStarted = null;
+    /** Сколько байт PCM16/24k уже выдала OpenAI (для логов). */
+    this.audioBytesOut = 0;
+  }
+
+  connect() {
+    const url = `wss://api.openai.com/v1/realtime?model=${encodeURIComponent(this.model)}`;
+    this.ws = new WebSocket(url, {
+      headers: {
+        Authorization: `Bearer ${this.apiKey}`,
+        'OpenAI-Beta': 'realtime=v1'
+      }
+    });
+
+    this.ws.on('message', (data) => {
+      let msg;
+      try {
+        msg = JSON.parse(data.toString());
+      } catch {
+        return;
+      }
+
+      if (msg.type === 'error') {
+        log('[openai] error event:', JSON.stringify(msg));
+        if (this.onError) this.onError(msg);
+        return;
+      }
+
+      if (msg.type === 'session.created') {
+        this.sendSessionUpdate();
+        return;
+      }
+
+      if (msg.type === 'session.updated') {
+        this.ready = true;
+        log('[openai] session updated — streaming enabled');
+        for (const chunk of this.preReadyMic) this.feedPcm16Audio(chunk);
+        this.preReadyMic.length = 0;
+        /* Триггерим первое сообщение AI: пусть здоровается сам, не ждёт VAD абонента. */
+        if (this.greeting) this.requestInitialGreeting();
+        return;
+      }
+
+      const audioTypes = ['response.output_audio.delta', 'response.audio.delta'];
+      if (audioTypes.includes(msg.type)) {
+        const b64 = msg.delta || msg.audio;
+        if (b64 && this.onAudioDelta) {
+          const pcmBuf = Buffer.from(b64, 'base64');
+          this.audioBytesOut += pcmBuf.length;
+          this.onAudioDelta(pcmBuf);
+          if (this.audioBytesOut <= pcmBuf.length) {
+            log('[openai] first audio delta received (' + pcmBuf.length + ' bytes)');
+          }
+        }
+        return;
+      }
+
+      if (msg.type === 'response.created') {
+        debug('[openai] response.created');
+        return;
+      }
+      if (msg.type === 'response.done') {
+        log('[openai] response.done bytes=', this.audioBytesOut);
+        return;
+      }
+      if (msg.type === 'response.output_item.added') {
+        debug('[openai] response.output_item.added');
+        return;
+      }
+      if (msg.type === 'conversation.item.input_audio_transcription.completed') {
+        log('[openai] user said:', msg.transcript || '');
+        return;
+      }
+      if (
+        msg.type === 'response.audio_transcript.done' ||
+        msg.type === 'response.output_audio_transcript.done'
+      ) {
+        log('[openai] AI said:', msg.transcript || '');
+        return;
+      }
+
+      if (msg.type === 'input_audio_buffer.speech_started') {
+        log('[openai] VAD: caller speech started');
+        if (this.onSpeechStarted) this.onSpeechStarted();
+        return;
+      }
+      if (msg.type === 'input_audio_buffer.speech_stopped') {
+        log('[openai] VAD: caller speech stopped');
+        return;
+      }
+      if (msg.type === 'input_audio_buffer.committed') {
+        debug('[openai] input audio committed');
+        return;
+      }
+
+      debug('[openai]', msg.type);
+    });
+
+    this.ws.on('close', (code, reason) => {
+      log('[openai] websocket closed', code, reason?.toString?.() || '');
+      this.ready = false;
+    });
+
+    this.ws.on('error', (err) => {
+      log('[openai] websocket error', err.message);
+      if (this.onError) this.onError(err);
+    });
+
+    return new Promise((resolve, reject) => {
+      this.ws.once('open', () => {
+        log('[openai] websocket connected');
+        resolve();
+      });
+      this.ws.once('error', reject);
+    });
+  }
+
+  sendSessionUpdate() {
+    const session = {
+      modalities: ['text', 'audio'],
+      instructions: this.instructions,
+      voice: process.env.OPENAI_VOICE || 'alloy',
+      input_audio_format: 'pcm16',
+      output_audio_format: 'pcm16',
+      input_audio_transcription: { model: 'whisper-1' },
+      turn_detection: {
+        type: 'server_vad',
+        /* Телефония 8 кГц μ-law — голос приходит тише и шумнее, чем студийный микрофон,
+         * поэтому порог занижаем, иначе VAD будет молчать. */
+        threshold: Number(process.env.VAD_THRESHOLD || 0.3),
+        prefix_padding_ms: Number(process.env.VAD_PREFIX_MS || 300),
+        silence_duration_ms: Number(process.env.VAD_SILENCE_MS || 700),
+        create_response: true
+      },
+      temperature: Number(process.env.OPENAI_TEMPERATURE || 0.8)
+    };
+
+    const payload = { type: 'session.update', session };
+    this.ws.send(JSON.stringify(payload));
+    log('[openai] session.update sent (voice=' + session.voice + ')');
+  }
+
+  /** Просим OpenAI сгенерировать первый аудио-ответ (приветствие), не дожидаясь абонента. */
+  requestInitialGreeting() {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      this.ws.send(
+        JSON.stringify({
+          type: 'response.create',
+          response: {
+            modalities: ['audio', 'text'],
+            instructions: this.greeting
+          }
+        })
+      );
+      log('[openai] initial greeting requested');
+    } catch (e) {
+      debug('greeting send failed', e.message);
+    }
+  }
+
+  feedPcm16Audio(buf24k) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.pendingIn24k = Buffer.concat([this.pendingIn24k, buf24k]);
+    while (this.pendingIn24k.length >= OPENAI_FRAME_BYTES_RT) {
+      const chunk = this.pendingIn24k.subarray(0, OPENAI_FRAME_BYTES_RT);
+      this.pendingIn24k = Buffer.from(this.pendingIn24k.subarray(OPENAI_FRAME_BYTES_RT));
+      const evt = {
+        type: 'input_audio_buffer.append',
+        audio: chunk.toString('base64')
+      };
+      try {
+        this.ws.send(JSON.stringify(evt));
+      } catch (e) {
+        debug('ws send append failed', e.message);
+        break;
+      }
+    }
+  }
+
+  appendPcm16Audio(buf24k) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.ready) {
+      const b = Buffer.from(buf24k);
+      let sum = 0;
+      for (const x of this.preReadyMic) sum += x.length;
+      if (sum + b.length <= PREBUFFER_MAX) this.preReadyMic.push(b);
+      return;
+    }
+    this.feedPcm16Audio(buf24k);
+  }
+
+  cancelResponse() {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      this.ws.send(JSON.stringify({ type: 'response.cancel' }));
+    } catch (_) {}
+  }
+
+  close() {
+    try {
+      if (this.ws) this.ws.close();
+    } catch (_) {}
+  }
+}
+
+/* --------------------------- Call session --------------------------- */
+
+async function bindRtpSocketInRange(minPort, maxPort, onMessage) {
+  for (let port = minPort; port <= maxPort; port++) {
+    const sock = dgram.createSocket('udp4');
+    try {
+      await new Promise((resolve, reject) => {
+        const onErr = (e) => reject(e);
+        sock.once('error', onErr);
+        sock.bind(port, '0.0.0.0', () => {
+          sock.removeListener('error', onErr);
+          resolve();
+        });
+      });
+      sock.on('message', onMessage);
+      sock.on('error', (e) => log('[rtp] socket error', e.message));
+      return { sock, port };
+    } catch {
+      try {
+        sock.close();
+      } catch (_) {}
+    }
+  }
+  throw new Error(`No free UDP port in ${minPort}-${maxPort} (expand RTP_PORT_MIN/MAX or compose UDP range)`);
+}
+
+class VoiceAiCallSession {
+  constructor({
+    client,
+    channel,
+    aiRtpHost,
+    recordingsDir,
+    instructions,
+    greeting,
+    outboundWeb
+  }) {
+    this.client = client;
+    this.channel = channel;
+    /** Исходящий с /api/call — не вызывать answer(): иначе PJSIP-нога может не дойти до гудка. */
+    this.outboundWeb = outboundWeb === true;
+    /** @type {string|null|undefined} */
+    this.instructions = instructions;
+    /** @type {string|null|undefined} */
+    this.greeting = greeting;
+    this.rtpPort = null;
+    this.aiRtpHost = aiRtpHost;
+    this.recordingsDir = recordingsDir;
+    this.bridge = null;
+    this.extChannel = null;
+    this.rtpSocket = null;
+    this.remoteRtp = null;
+    this.rtpSeq = Math.floor(Math.random() * 0xffff);
+    this.rtpTs = Math.floor(Math.random() * 0xffffffff);
+    this.rtpSsrc = Math.floor(Math.random() * 0xffffffff);
+    this.peerSsrc = null;
+
+    this.ai = null;
+
+    this.outPcm24Queue = Buffer.alloc(0);
+    this.rtTimer = null;
+
+    this.callId = channel.id;
+
+    this.recIn = null;
+    this.recOut = null;
+  }
+
+  async start() {
+    const apiKey = process.env.OPENAI_API_KEY;
+    if (!apiKey) throw new Error('OPENAI_API_KEY is required');
+
+    fs.mkdirSync(this.recordingsDir, { recursive: true });
+    const safeId = this.callId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    this.recIn = fs.createWriteStream(path.join(this.recordingsDir, `pcm16-in-${safeId}.raw`));
+    this.recOut = fs.createWriteStream(path.join(this.recordingsDir, `pcm16-out-${safeId}.raw`));
+
+    const finalInstructions =
+      this.instructions ||
+      process.env.AI_SYSTEM_PROMPT ||
+      'Ты дружелюбный голосовой ассистент по телефону. Отвечай естественно, коротко и по делу. Говори по-русски, если собеседник не перешёл на другой язык.';
+
+    /* Приоритет: greeting из веб-формы → AI_GREETING из .env → дефолтная инструкция.
+     * Чтобы AI всегда здоровался первым и не молчал в ожидании VAD абонента. */
+    const greetingInstr =
+      this.greeting ||
+      process.env.AI_GREETING ||
+      'Поздоровайся коротко и приветливо одной фразой по-русски (например: «Здравствуйте! Это AI-ассистент. Чем могу помочь?»). После приветствия жди ответа собеседника.';
+
+    this.ai = new OpenAiRealtimeSession({
+      apiKey,
+      model: process.env.OPENAI_REALTIME_MODEL || 'gpt-4o-realtime-preview-2024-12-17',
+      instructions: finalInstructions,
+      greeting: greetingInstr
+    });
+
+    this.ai.onAudioDelta = (pcmBuf) => {
+      if (this.recOut) this.recOut.write(pcmBuf);
+      this.outPcm24Queue = Buffer.concat([this.outPcm24Queue, pcmBuf]);
+    };
+
+    this.ai.onSpeechStarted = () => {
+      if (process.env.BARGE_IN_CANCEL !== '0') {
+        this.outPcm24Queue = Buffer.alloc(0);
+        this.ai.cancelResponse();
+      }
+    };
+
+    this.ai.onError = () => {};
+
+    if (!this.outboundWeb) {
+      try {
+        await promisify(this.channel.answer.bind(this.channel))();
+      } catch (e) {
+        debug('channel.answer:', e.message);
+      }
+    } else {
+      debug('skip channel.answer (outbound web)');
+    }
+
+    this.bridge = await this.client.bridges.create({ type: 'mixing' });
+    await promisify(this.bridge.addChannel.bind(this.bridge))({ channel: this.channel.id });
+
+    await this.bindRtp();
+
+    const externalHost = `${this.aiRtpHost}:${this.rtpPort}`;
+    log('[ari] creating externalMedia', externalHost);
+
+    this.extChannel = await promisify(this.client.channels.externalMedia.bind(this.client.channels))({
+      app: STASIS_APP,
+      external_host: externalHost,
+      format: 'ulaw',
+      encapsulation: 'rtp',
+      transport: 'udp',
+      connection_type: 'client',
+      direction: 'both'
+    });
+
+    await promisify(this.bridge.addChannel.bind(this.bridge))({ channel: this.extChannel.id });
+
+    /* Узнаём адрес/порт UnicastRTP, чтобы сразу слать туда наш RTP с голосом AI,
+     * не дожидаясь, пока Asterisk пришлёт нам первый пакет (symmetric RTP deadlock). */
+    try {
+      const getVar = promisify(this.client.channels.getChannelVar.bind(this.client.channels));
+      const a = await getVar({ channelId: this.extChannel.id, variable: 'UNICASTRTP_LOCAL_ADDRESS' });
+      const p = await getVar({ channelId: this.extChannel.id, variable: 'UNICASTRTP_LOCAL_PORT' });
+      const addr = (a && a.value) || null;
+      const port = (p && p.value) ? Number(p.value) : null;
+      if (addr && port) {
+        this.remoteRtp = { address: addr, port };
+        log('[rtp] UnicastRTP target resolved', addr + ':' + port);
+      } else {
+        log('[rtp] WARN UnicastRTP_LOCAL_* not present, will wait for first inbound packet');
+      }
+    } catch (e) {
+      log('[rtp] WARN cannot read UNICASTRTP_LOCAL_*:', e.message);
+    }
+
+    await this.ai.connect();
+
+    this.rtTimer = setInterval(() => this.flushRtpOutbound(), 20);
+
+    log('[session] call bridge active', this.channel.id, '+', this.extChannel.id);
+  }
+
+  async bindRtp() {
+    let pktCount = 0;
+    let bytesIn = 0;
+    let energySum = 0;
+    let lastReportT = Date.now();
+    /* Раз в 2 секунды печатаем статистику входящего RTP, чтобы видеть: идут ли пакеты,
+     * и каков средний уровень громкости (полезно для понимания, почему OpenAI-VAD молчит). */
+    const reportTimer = setInterval(() => {
+      if (pktCount === 0) return;
+      const dt = (Date.now() - lastReportT) / 1000;
+      const rms = Math.round(Math.sqrt(energySum / Math.max(1, bytesIn / 2)));
+      log(
+        '[rtp/in] pkt=' + pktCount +
+          ' bytes=' + bytesIn +
+          ' rate=' + Math.round(pktCount / Math.max(1, dt)) + 'pps' +
+          ' avgRMS=' + rms
+      );
+      pktCount = 0;
+      bytesIn = 0;
+      energySum = 0;
+      lastReportT = Date.now();
+    }, 2000);
+    this._rtpReportTimer = reportTimer;
+
+    const onMsg = (msg, rinfo) => {
+      if (!this.remoteRtp) {
+        this.remoteRtp = { address: rinfo.address, port: rinfo.port };
+        log('[rtp] peer (from inbound)', this.remoteRtp.address, this.remoteRtp.port);
+      }
+      const rtp = parseRtp(msg);
+      if (!rtp || rtp.pt !== RTP_PT_PCMU) return;
+      if (this.peerSsrc == null) this.peerSsrc = rtp.ssrc;
+      pktCount++;
+      bytesIn += rtp.payload.length;
+      if (pktCount === 1 && this._rtpReportTimer) {
+        log('[rtp] first audio packet from caller (' + rinfo.address + ':' + rinfo.port + ')');
+      }
+
+      const pcm8 = pcm16ChunkFromMuLaw(rtp.payload);
+      /* RMS PCM16 для оценки уровня (0..32767) */
+      const view = new Int16Array(pcm8.buffer, pcm8.byteOffset, pcm8.length);
+      for (let i = 0; i < view.length; i++) energySum += view[i] * view[i];
+
+      if (this.recIn) this.recIn.write(Buffer.from(pcm8.buffer, pcm8.byteOffset, pcm8.byteLength));
+
+      const pcm24 = upsample8kTo24k(pcm8);
+      const pcmBuf = int16ToBufferLE(pcm24);
+      this.ai.appendPcm16Audio(pcmBuf);
+    };
+
+    const { sock, port } = await bindRtpSocketInRange(RTP_BIND_MIN, RTP_BIND_MAX, onMsg);
+    this.rtpSocket = sock;
+    this.rtpPort = port;
+    log('[rtp] listening udp 0.0.0.0:' + this.rtpPort);
+  }
+
+  flushRtpOutbound() {
+    if (!this.remoteRtp || !this.rtpSocket) return;
+
+    /* Если очередь от OpenAI пустая — отправим тишину (μ-law 0xFF), чтобы:
+     *  1) Asterisk-овский UnicastRTP считал нас «живым» peer и сам начал слать нам RTP абонента;
+     *  2) у абонента не было «звуковой ямы» в моменты, когда AI ничего не говорит. */
+    const needBytes = FRAME_SAMPLES * 3 * 2;
+    if (this.outPcm24Queue.length < needBytes) {
+      const silence = Buffer.alloc(FRAME_SAMPLES, 0xff);
+      const pkt = buildRtpPacket(silence, this.rtpSeq, this.rtpTs, this.rtpSsrc);
+      this.rtpSeq = (this.rtpSeq + 1) & 0xffff;
+      this.rtpTs = (this.rtpTs + FRAME_SAMPLES) >>> 0;
+      try {
+        this.rtpSocket.send(pkt, this.remoteRtp.port, this.remoteRtp.address);
+      } catch (e) {
+        debug('rtp silence send err', e.message);
+      }
+      return;
+    }
+
+    const chunk24 = this.outPcm24Queue.subarray(0, needBytes);
+    this.outPcm24Queue = Buffer.from(this.outPcm24Queue.subarray(needBytes));
+
+    const pcm24 = bufferLeToInt16(chunk24);
+    const pcm8 = downsample24kTo8k(pcm24);
+    const mu = muLawFromPcm16Chunk(pcm8);
+
+    const pkt = buildRtpPacket(mu, this.rtpSeq, this.rtpTs, this.rtpSsrc);
+    this.rtpSeq = (this.rtpSeq + 1) & 0xffff;
+    this.rtpTs = (this.rtpTs + FRAME_SAMPLES) >>> 0;
+
+    try {
+      this.rtpSocket.send(pkt, this.remoteRtp.port, this.remoteRtp.address);
+    } catch (e) {
+      debug('rtp send error', e.message);
+    }
+  }
+
+  async destroy(reason) {
+    log('[session] teardown', reason || '');
+    if (this.rtTimer) clearInterval(this.rtTimer);
+    if (this._rtpReportTimer) clearInterval(this._rtpReportTimer);
+    if (this.ai) this.ai.close();
+    if (this.rtpSocket) {
+      try {
+        this.rtpSocket.close();
+      } catch (_) {}
+    }
+    if (this.recIn) {
+      this.recIn.end();
+      this.recIn = null;
+    }
+    if (this.recOut) {
+      this.recOut.end();
+      this.recOut = null;
+    }
+
+    try {
+      if (this.extChannel) await promisify(this.extChannel.hangup.bind(this.extChannel))();
+    } catch (_) {}
+    try {
+      if (this.bridge) await promisify(this.bridge.destroy.bind(this.bridge))();
+    } catch (_) {}
+  }
+}
+
+/* ------------------------------ Main ------------------------------ */
+
+function connectAri(url, user, pass) {
+  return new Promise((resolve, reject) => {
+    ariClient.connect(url, user, pass, (err, client) => {
+      if (err) reject(err);
+      else resolve(client);
+    });
+  });
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function connectAriWithRetry(url, user, pass, attempts, delayMs) {
+  let lastErr;
+  for (let i = 1; i <= attempts; i++) {
+    try {
+      return await connectAri(url, user, pass);
+    } catch (e) {
+      lastErr = e;
+      log(`ARI connect attempt ${i}/${attempts} failed:`, e.code || e.message);
+      if (i < attempts) await sleep(delayMs);
+    }
+  }
+  throw lastErr;
+}
+
+function normalizeDigits(input) {
+  if (!input || typeof input !== 'string') return '';
+  return input.replace(/\D/g, '');
+}
+
+function readBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    let n = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      n += c.length;
+      if (n > maxBytes) {
+        reject(new Error('Body too large'));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function webCallAuthOk(req) {
+  const secret = process.env.WEB_CALL_SECRET;
+  if (!secret) return true;
+  const auth = req.headers.authorization || '';
+  const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  return bearer === secret;
+}
+
+function normalizeSipField(v) {
+  if (v == null || typeof v !== 'string') return '';
+  let s = v.replace(/\r/g, '').replace(/\ufeff/g, '').trim();
+  if (s.length >= 2 && s[0] === s[s.length - 1] && (s[0] === '"' || s[0] === "'")) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function validateSipLogin(login) {
+  if (!login || login.length < 3 || login.length > 64) return false;
+  return /^[0-9A-Za-z_.-]+$/.test(login);
+}
+
+function dataDir() {
+  return process.env.DATA_DIR || path.join(__dirname, 'data');
+}
+
+function sipProfilesPath() {
+  return process.env.SIP_PROFILES_FILE || path.join(dataDir(), 'sip-profiles.json');
+}
+
+function readSipProfiles() {
+  const p = sipProfilesPath();
+  if (!fs.existsSync(p)) return [];
+  try {
+    const j = JSON.parse(fs.readFileSync(p, 'utf8'));
+    return Array.isArray(j) ? j : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeSipProfiles(arr) {
+  const p = sipProfilesPath();
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, JSON.stringify(arr, null, 2), 'utf8');
+}
+
+function getProfileById(id) {
+  return readSipProfiles().find((x) => x && x.id === id);
+}
+
+function publicProfile(p) {
+  return {
+    id: p.id,
+    label: p.label || '',
+    sipHost: p.sipHost,
+    sipLogin: p.sipLogin,
+    hasPassword: !!(p.sipPassword && String(p.sipPassword).length > 0),
+    outboundCallerId: p.outboundCallerId || ''
+  };
+}
+
+/** FQDN или IPv4 для SIP-сервера (провайдер). */
+function validateSipHostInput(raw) {
+  const h = normalizeSipField(raw).toLowerCase();
+  if (!h || h.length > 253 || h.includes('..')) return null;
+  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(h)) {
+    const p = h.split('.').map(Number);
+    return p.every((x) => x >= 0 && x <= 255) ? h : null;
+  }
+  if (/^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/i.test(h)) return h;
+  return null;
+}
+
+function dockerExec(args) {
+  return execFileSync('docker', args, {
+    encoding: 'utf8',
+    maxBuffer: 4 * 1024 * 1024,
+    timeout: 60000,
+    windowsHide: true
+  });
+}
+
+function resolveZadarmaTemplatePath() {
+  const candidates = [
+    process.env.ZADARMA_FRAGMENT_TEMPLATE,
+    path.join(__dirname, 'templates', 'zadarma.fragment.template'),
+    path.join(__dirname, '..', 'asterisk', 'zadarma.fragment.template')
+  ].filter(Boolean);
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  throw new Error('Шаблон zadarma.fragment.template не найден. Проверьте ZADARMA_FRAGMENT_TEMPLATE или папку asterisk/.');
+}
+
+/**
+ * @param {string|undefined} outboundCallerDigits — только цифры E.164; undefined = взять из OUTBOUND_CALLER_ID (.env)
+ */
+function writeZadarmaFrag(login, password, zadarmaHost, outboundCallerDigits) {
+  const tplPath = resolveZadarmaTemplatePath();
+  const outDir = process.env.PJSIP_USER_DIR || path.join(__dirname, 'pjsip-user');
+  const host =
+    zadarmaHost ||
+    validateSipHostInput(process.env.ZADARMA_SIP_HOST || '') ||
+    'sip.zadarma.com';
+  fs.mkdirSync(outDir, { recursive: true });
+  let text = fs.readFileSync(tplPath, 'utf8');
+  text = text.split('__SIP_LOGIN__').join(login);
+  text = text.split('__SIP_PASSWORD__').join(password);
+  text = text.split('__ZADARMA_SIP_HOST__').join(host);
+  let cid =
+    outboundCallerDigits === undefined
+      ? normalizeDigits(process.env.OUTBOUND_CALLER_ID || '')
+      : String(outboundCallerDigits || '').replace(/\D/g, '');
+  if (outboundCallerDigits !== undefined && cid.length < 10) {
+    cid = normalizeDigits(process.env.OUTBOUND_CALLER_ID || '');
+  }
+  const callerLine =
+    cid.length >= 10 && cid.length <= 15 ? `callerid= <${cid}>\n` : '';
+  text = text.split('__CALLER_ID_LINE__').join(callerLine);
+  fs.writeFileSync(path.join(outDir, 'frag.conf'), text, 'utf8');
+}
+
+function pjsipReloadOnly() {
+  const container = process.env.ASTERISK_CONTAINER || 'vapi2-asterisk';
+  dockerExec(['exec', container, 'asterisk', '-rx', 'pjsip reload']);
+  dockerExec(['exec', container, 'sh', '-c', 'sleep 2']);
+}
+
+function pjsipShowRegistrations() {
+  const container = process.env.ASTERISK_CONTAINER || 'vapi2-asterisk';
+  return dockerExec(['exec', container, 'asterisk', '-rx', 'pjsip show registrations']);
+}
+
+function registrationStateFromShowRegOutput(regText) {
+  if (!regText || typeof regText !== 'string') {
+    return { ok: false, registered: false, rejected: false, detail: 'пустой ответ CLI' };
+  }
+  const rejected = /Rejected/i.test(regText);
+  const registered = /Registered/i.test(regText);
+  const ok = registered && !rejected;
+  return {
+    ok,
+    registered,
+    rejected,
+    detail: ok
+      ? 'Registered'
+      : rejected || /401/i.test(regText)
+        ? 'Rejected или 401 — неверный SIP-логин/пароль или неверный сервер (sip.zadarma.com vs pbx.zadarma.com)'
+        : 'нет строки Registered — проверьте учётные данные Zadarma'
+  };
+}
+
+/** @returns {{ ok: true } | { ok: false, detail: string } | { ok: null, dockerError: string }} */
+function getLiveRegistrationState() {
+  try {
+    const txt = pjsipShowRegistrations();
+    const s = registrationStateFromShowRegOutput(txt);
+    return s.ok ? { ok: true } : { ok: false, detail: s.detail };
+  } catch (e) {
+    return { ok: null, dockerError: e.message || String(e) };
+  }
+}
+
+/** После pjsip reload регистрация появляется не сразу — ждём, иначе INVITE уходит без транка. */
+async function waitForSipRegistered(maxWaitMs, intervalMs) {
+  const deadline = Date.now() + maxWaitMs;
+  const step = intervalMs || 800;
+  while (Date.now() < deadline) {
+    const reg = getLiveRegistrationState();
+    if (reg.ok === true) return { ok: true };
+    if (reg.ok === null) return reg;
+    await sleep(step);
+  }
+  return { ok: false, detail: 'таймаут ожидания Registered после reload' };
+}
+
+function reloadPjsipAndShowReg() {
+  pjsipReloadOnly();
+  return pjsipShowRegistrations();
+}
+
+async function handleSipTest(body, res) {
+  const hostRaw =
+    body.sipHost || body.zadarmaHost || process.env.ZADARMA_SIP_HOST || 'sip.zadarma.com';
+  const zadarmaHost = validateSipHostInput(hostRaw);
+  if (!zadarmaHost) {
+    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(
+      JSON.stringify({
+        error:
+          'Некорректный SIP-сервер: укажите FQDN (например pbx.zadarma.com) или IPv4.'
+      })
+    );
+    return;
+  }
+  const login = normalizeSipField(body.sipLogin || body.login || '');
+  let password = normalizeSipField(body.sipPassword || body.password || '');
+  if (password.includes('\n')) {
+    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: 'Пароль не должен содержать перевод строки.' }));
+    return;
+  }
+  if (!validateSipLogin(login)) {
+    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(
+      JSON.stringify({
+        error: 'Логин SIP: 3–64 символа, только буквы, цифры, дефис, подчёркивание, точка (например 564813-102).'
+      })
+    );
+    return;
+  }
+  if (!password || password.length > 200) {
+    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: 'Пароль: 1–200 символов.' }));
+    return;
+  }
+
+  try {
+    writeZadarmaFrag(login, password, zadarmaHost, undefined);
+  } catch (e) {
+    log('[api/sip-test] write frag failed', e.message);
+    res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: e.message }));
+    return;
+  }
+
+  let regText;
+  try {
+    regText = reloadPjsipAndShowReg();
+  } catch (e) {
+    const stderr = e.stderr ? String(e.stderr).trim() : '';
+    const dockerErr = [e.message, stderr].filter(Boolean).join(' — ');
+    log('[api/sip-test] docker exec failed', dockerErr);
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(
+      JSON.stringify({
+        ok: false,
+        dockerError: dockerErr,
+        hint:
+          'Не удалось выполнить docker exec (на Windows проверьте Docker Desktop и что контейнер ai-server смонтировал /var/run/docker.sock). Либо скопируйте логин/пароль в .env и выполните: docker compose restart asterisk'
+      })
+    );
+    return;
+  }
+
+  const rejected = /Rejected/i.test(regText);
+  const registered = /Registered/i.test(regText);
+  const ok = registered && !rejected;
+  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(
+    JSON.stringify({
+      ok,
+      registered,
+      rejected,
+      zadarmaHost,
+      registrationsOutput: regText,
+      message: ok
+        ? 'Регистрация успешна (Registered). Можно звонить с главной страницы.'
+        : 'Всё ещё не Registered — проверьте пароль, хост SIP-сервера или ограничение по IP у провайдера.'
+    })
+  );
+}
+
+async function sipTrunkSnapshot(client) {
+  const want = process.env.PJSIP_TRUNK_ENDPOINT || 'zadarma-endpoint';
+  try {
+    const listAsync = promisify(client.endpoints.list.bind(client.endpoints));
+    const eps = await listAsync();
+    const ep = (Array.isArray(eps) ? eps : []).find(
+      (e) => e && e.technology === 'PJSIP' && e.resource === want
+    );
+    return {
+      trunk: want,
+      found: !!ep,
+      state: ep && ep.state,
+      channel_ids: ep && ep.channel_ids
+    };
+  } catch (e) {
+    return { trunk: want, found: false, error: e.message };
+  }
+}
+
+async function handleSipProfilesGet(res) {
+  const list = readSipProfiles().map(publicProfile);
+  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify({ profiles: list }));
+}
+
+async function handleSipProfilesPost(body, res) {
+  const label = typeof body.label === 'string' ? body.label.trim().slice(0, 120) : '';
+  const sipHost = validateSipHostInput(body.sipHost);
+  if (!sipHost) {
+    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: 'Укажите корректный SIP-сервер (FQDN или IPv4).' }));
+    return;
+  }
+  const sipLogin = normalizeSipField(body.sipLogin || '');
+  if (!validateSipLogin(sipLogin)) {
+    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(
+      JSON.stringify({
+        error: 'Логин SIP: 3–64 символа, буквы, цифры, дефис, подчёркивание, точка.'
+      })
+    );
+    return;
+  }
+  const pwdInBody = Object.prototype.hasOwnProperty.call(body, 'sipPassword');
+  let sipPassword = pwdInBody ? normalizeSipField(String(body.sipPassword ?? '')) : '';
+  if (sipPassword.includes('\n')) {
+    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: 'Пароль не должен содержать перевод строки.' }));
+    return;
+  }
+  const outboundCallerId =
+    typeof body.outboundCallerId === 'string' ? body.outboundCallerId.trim().slice(0, 32) : '';
+  let id = typeof body.id === 'string' ? body.id.trim() : '';
+  const list = readSipProfiles();
+  const idx = id ? list.findIndex((x) => x.id === id) : -1;
+  if (id && idx < 0) {
+    res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: 'Профиль с таким id не найден.' }));
+    return;
+  }
+
+  if (idx >= 0) {
+    if (!pwdInBody || sipPassword === '') sipPassword = list[idx].sipPassword || '';
+    if (!sipPassword) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'В профиле нет пароля — введите SIP-пароль и сохраните.' }));
+      return;
+    }
+    list[idx] = {
+      ...list[idx],
+      label: label || list[idx].label || sipLogin,
+      sipHost,
+      sipLogin,
+      sipPassword,
+      outboundCallerId: outboundCallerId || list[idx].outboundCallerId || ''
+    };
+    id = list[idx].id;
+  } else {
+    if (!sipPassword || sipPassword.length > 200) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'Для нового профиля нужен SIP-пароль (1–200 символов).' }));
+      return;
+    }
+    id = crypto.randomUUID();
+    list.push({
+      id,
+      label: label || sipLogin,
+      sipHost,
+      sipLogin,
+      sipPassword,
+      outboundCallerId
+    });
+  }
+  writeSipProfiles(list);
+  const saved = getProfileById(id);
+  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify({ ok: true, profile: publicProfile(saved) }));
+}
+
+function handleSipProfilesDelete(profileId, res) {
+  if (!profileId) {
+    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: 'Нужен id профиля.' }));
+    return;
+  }
+  const list = readSipProfiles().filter((x) => x.id !== profileId);
+  writeSipProfiles(list);
+  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify({ ok: true }));
+}
+
+async function handleOutboundCall(client, body, res) {
+  const digits = normalizeDigits(body.number);
+  /* 3..15 цифр: разрешаем короткие тестовые номера (100, 8888 эхо Zadarma и т.п.). */
+  if (!digits || digits.length < 3 || digits.length > 15) {
+    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(
+      JSON.stringify({
+        error:
+          'Укажите номер от 3 до 15 цифр. ' +
+          'Для теста SIP подойдут короткие: 8888 (эхо Zadarma), 100 (инфо), внутренний номер вашей АТС. ' +
+          'Боевой звонок — в международном формате, например 380936501751.'
+      })
+    );
+    return;
+  }
+
+  let callerIdDigitsForOriginate = normalizeDigits(process.env.OUTBOUND_CALLER_ID || '');
+  const profileId = typeof body.profileId === 'string' ? body.profileId.trim() : '';
+
+  if (profileId) {
+    const p = getProfileById(profileId);
+    if (!p) {
+      res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'Профиль SIP не найден. Сохраните его на /sip-test.html.' }));
+      return;
+    }
+    const host = validateSipHostInput(p.sipHost);
+    if (!host || !validateSipLogin(p.sipLogin)) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'В профиле повреждены sipHost или sipLogin.' }));
+      return;
+    }
+    const pw = normalizeSipField(p.sipPassword || '');
+    if (!pw) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'В профиле нет пароля — отредактируйте и сохраните снова.' }));
+      return;
+    }
+    try {
+      writeZadarmaFrag(p.sipLogin, pw, host, normalizeDigits(p.outboundCallerId || ''));
+      pjsipReloadOnly();
+      const regWaitMs = Number(process.env.PJSIP_REG_WAIT_MS || 20000);
+      const waited = await waitForSipRegistered(regWaitMs, 600);
+      if (waited.ok !== true) {
+        log('[api/call] SIP not registered after profile reload', waited.detail || waited.dockerError);
+        res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            error:
+              'После применения профиля SIP ещё не Registered. Подождите и повторите, или проверьте логин/сервер. ' +
+              (waited.detail || waited.dockerError || '')
+          })
+        );
+        return;
+      }
+    } catch (e) {
+      log('[api/call] apply profile / pjsip reload failed', e.message);
+      res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          error:
+            (e.message || 'docker / pjsip reload') +
+            ' — не удалось применить профиль (Docker, контейнер Asterisk).'
+        })
+      );
+      return;
+    }
+    const pd = normalizeDigits(p.outboundCallerId || '');
+    if (pd.length >= 10 && pd.length <= 15) callerIdDigitsForOriginate = pd;
+  }
+
+  if (process.env.SKIP_SIP_REGISTRATION_CHECK !== '1') {
+    const reg = getLiveRegistrationState();
+    if (reg.ok === false) {
+      res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          error:
+            'SIP не в статусе Registered — звонок не пойдёт. Проверьте профиль на /sip-test.html или .env. ' +
+            reg.detail
+        })
+      );
+      return;
+    }
+    if (reg.ok === null) {
+      res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          error:
+            'Не удалось проверить SIP-регистрацию (docker exec Asterisk). ' + (reg.dockerError || '')
+        })
+      );
+      return;
+    }
+  }
+
+  let prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+  if (prompt.length > 12000) prompt = prompt.slice(0, 12000);
+  let greeting = typeof body.greeting === 'string' ? body.greeting.trim() : '';
+  if (greeting.length > 4000) greeting = greeting.slice(0, 4000);
+
+  const token = crypto.randomUUID();
+  pendingOutbound.set(token, {
+    instructions: prompt || null,
+    greeting: greeting || null,
+    expires: Date.now() + 30 * 60 * 1000
+  });
+
+  const endpointName = process.env.PJSIP_TRUNK_ENDPOINT || 'zadarma-endpoint';
+  const dialPrefix = (process.env.OUTBOUND_DIAL_PREFIX || '').replace(/\D/g, '');
+  const dialDigits = `${dialPrefix}${digits}`;
+  const endpointUri = `PJSIP/${dialDigits}@${endpointName}`;
+  const zadarmaHostForPai =
+    (profileId && getProfileById(profileId) && validateSipHostInput(getProfileById(profileId).sipHost)) ||
+    validateSipHostInput(process.env.ZADARMA_SIP_HOST || '') ||
+    'pbx.zadarma.com';
+
+  /* Маршрут через dialplan: устанавливаются CallerID и P-Asserted-Identity,
+   * на ответ Zadarma канал заходит в Stasis (см. asterisk/extensions.conf). */
+  const originateOpts = {
+    endpoint: endpointUri,
+    context: process.env.OUTBOUND_AI_CONTEXT || 'outbound-ai-stasis',
+    extension: dialDigits,
+    priority: 1,
+    timeout: Number(process.env.ORIGINATE_TIMEOUT_SEC || 120),
+    async: process.env.ORIGINATE_ASYNC !== '0',
+    formats: process.env.ORIGINATE_FORMATS || 'alaw,ulaw',
+    variables: {
+      AI_TOKEN: token,
+      PAI_NUM: callerIdDigitsForOriginate || '',
+      ZADARMA_HOST: zadarmaHostForPai
+    }
+  };
+  if (callerIdDigitsForOriginate.length >= 10 && callerIdDigitsForOriginate.length <= 15) {
+    originateOpts.callerId = `"${callerIdDigitsForOriginate}" <${callerIdDigitsForOriginate}>`;
+  }
+
+  try {
+    const ch = await promisify(client.channels.originate.bind(client.channels))(originateOpts);
+    log(
+      '[api/call] originate ok',
+      endpointUri,
+      '→',
+      originateOpts.context + ',' + originateOpts.extension,
+      'PAI=',
+      callerIdDigitsForOriginate || '(none)',
+      'profile=',
+      profileId || '(env)',
+      'channel=',
+      ch && ch.id
+    );
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        channelId: ch && ch.id,
+        dialed: dialDigits,
+        profileId: profileId || null,
+        message:
+          'Набор отправлен в Asterisk. После ответа абонента подключится AI. При ошибках SIP смотрите логи vapi2-asterisk.'
+      })
+    );
+  } catch (err) {
+    pendingOutbound.delete(token);
+    log('[api/call] originate failed', err.message || err);
+    res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: err.message || 'Originate failed' }));
+  }
+}
+
+async function main() {
+  const ariUrl = process.env.ARI_URL || 'http://127.0.0.1:8088';
+  const ariUser = process.env.ARI_USER || 'aiuser';
+  const ariPass = process.env.ARI_PASSWORD || 'change-this-ari-secret';
+  const aiRtpHost = process.env.AI_RTP_HOST || '127.0.0.1';
+  const httpPort = Number(process.env.HTTP_PORT || 8765);
+  const recordingsDir = process.env.RECORDINGS_DIR || path.join(process.cwd(), 'recordings');
+  const ariAttempts = Number(process.env.ARI_CONNECT_ATTEMPTS || 40);
+  const ariDelayMs = Number(process.env.ARI_CONNECT_DELAY_MS || 1500);
+
+  log('Booting voice AI bridge');
+  log('ARI:', ariUrl, 'user:', ariUser);
+  log('RTP UDP port range:', RTP_BIND_MIN + '-' + RTP_BIND_MAX, 'advertised host:', aiRtpHost);
+
+  const sessions = new Map();
+  let client = null;
+  const ariRetryPauseMs = Number(process.env.ARI_RETRY_PAUSE_MS || 5000);
+
+  function attachStasisHandlers(ari) {
+    ari.start(STASIS_APP);
+    log('Stasis app registered:', STASIS_APP);
+
+    ari.on('StasisStart', async (event, channel) => {
+      if (channel.name.includes('UnicastRTP')) {
+        debug('Ignoring UnicastRTP StasisStart', channel.name);
+        return;
+      }
+
+      const args = event.args || [];
+      let instructionsOverride;
+      let greetingOverride;
+      let outboundWeb = false;
+      const tok = typeof args[0] === 'string' ? args[0].trim() : '';
+      if (tok && pendingOutbound.has(tok)) {
+        const row = pendingOutbound.get(tok);
+        pendingOutbound.delete(tok);
+        /* Любой исходящий с /api/call — не answer(), даже если токен просрочен. */
+        outboundWeb = true;
+        const defaultPrompt =
+          process.env.AI_SYSTEM_PROMPT ||
+          'Ты дружелюбный голосовой ассистент по телефону. Отвечай по-русски, коротко и по делу.';
+        if (row && row.expires >= Date.now()) {
+          instructionsOverride = row.instructions || defaultPrompt;
+          greetingOverride = row.greeting || null;
+        } else {
+          instructionsOverride = defaultPrompt;
+        }
+      }
+
+      log(
+        'Stasis channel',
+        channel.id,
+        channel.name,
+        'state=',
+        channel.state,
+        'outboundWeb=',
+        outboundWeb,
+        'args=',
+        args
+      );
+
+      const sess = new VoiceAiCallSession({
+        client: ari,
+        channel,
+        aiRtpHost,
+        recordingsDir,
+        instructions: instructionsOverride,
+        greeting: greetingOverride,
+        outboundWeb
+      });
+
+      sessions.set(channel.id, sess);
+
+      channel.on('ChannelStateChange', (ev) => {
+        const st = ev && ev.channel && ev.channel.state;
+        if (st) log('[ari] state', channel.id, st);
+      });
+
+      channel.once('ChannelDestroyed', async (ev) => {
+        const cause = ev && (ev.cause_txt || ev.cause);
+        if (cause) log('[ari] ChannelDestroyed', channel.id, cause);
+        const s = sessions.get(channel.id);
+        if (s) {
+          await s.destroy(typeof cause === 'string' ? cause : 'caller hangup');
+          sessions.delete(channel.id);
+        }
+      });
+
+      try {
+        await sess.start();
+      } catch (e) {
+        log('Session start failed', e);
+        try {
+          await promisify(channel.hangup.bind(channel))();
+        } catch (_) {}
+        sessions.delete(channel.id);
+      }
+    });
+
+    ari.on('StasisEnd', (event, channel) => {
+      debug('StasisEnd', channel.id);
+    });
+  }
+
+  async function connectAriLoop() {
+    while (true) {
+      try {
+        const ari = await connectAriWithRetry(ariUrl, ariUser, ariPass, ariAttempts, ariDelayMs);
+        client = ari;
+        attachStasisHandlers(ari);
+        log('ARI connected');
+        return;
+      } catch (e) {
+        log('ARI unavailable, retry in', ariRetryPauseMs, 'ms:', e.message || e);
+        await sleep(ariRetryPauseMs);
+      }
+    }
+  }
+
+  const publicDir = path.join(__dirname, 'public');
+
+  const server = http.createServer(async (req, res) => {
+    const host = req.headers.host || 'localhost';
+    let url;
+    try {
+      url = new URL(req.url || '/', `http://${host}`);
+    } catch {
+      res.writeHead(400);
+      res.end();
+      return;
+    }
+
+    const route = url.pathname;
+    const cors = {
+      'Access-Control-Allow-Origin': req.headers.origin || '*',
+      'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      'Access-Control-Max-Age': '86400'
+    };
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, cors);
+      res.end();
+      return;
+    }
+
+    try {
+      if (route === '/health' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            ariConnected: !!client,
+            stasis: STASIS_APP,
+            sessions: sessions.size,
+            webCall: true
+          })
+        );
+        return;
+      }
+
+      if (route === '/api/sip-status' && req.method === 'GET') {
+        if (!client) {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(
+            JSON.stringify({
+              trunk: process.env.PJSIP_TRUNK_ENDPOINT || 'zadarma-endpoint',
+              found: false,
+              error:
+                'ARI ещё не подключён — Asterisk не отвечает на ' +
+                (process.env.ARI_URL || '') +
+                '. Проверьте логи контейнера vapi2-asterisk.'
+            })
+          );
+          return;
+        }
+        const snap = await sipTrunkSnapshot(client);
+        let registration = null;
+        try {
+          const txt = pjsipShowRegistrations();
+          const s = registrationStateFromShowRegOutput(txt);
+          registration = {
+            ok: s.ok,
+            registered: s.registered,
+            rejected: s.rejected,
+            detail: s.detail,
+            canDial: s.ok
+          };
+        } catch (e) {
+          registration = { ok: null, canDial: null, dockerError: e.message || String(e) };
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            ...snap,
+            registration,
+            hintRu:
+              'Нет гудков при «успешном» запуске с сайта = почти всегда неверный SIP-пароль. В Docker-логах Asterisk: PJSIP_EFAILEDCREDENTIAL или 401. В .env должны быть SIP_LOGIN и SIP_PASSWORD из Zadarma → настройки SIP (не пароль от входа на сайт). Перезапуск: docker compose down && docker compose up --build.'
+          })
+        );
+        return;
+      }
+
+      if (route === '/' && req.method === 'GET') {
+        const indexPath = path.join(publicDir, 'index.html');
+        if (!fs.existsSync(indexPath)) {
+          res.writeHead(500, { 'Content-Type': 'text/plain' });
+          res.end('public/index.html missing');
+          return;
+        }
+        const html = fs.readFileSync(indexPath, 'utf8');
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(html);
+        return;
+      }
+
+      if (route === '/sip-test.html' && req.method === 'GET') {
+        const p = path.join(publicDir, 'sip-test.html');
+        if (!fs.existsSync(p)) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(fs.readFileSync(p, 'utf8'));
+        return;
+      }
+
+      if (route === '/api/sip-test' && req.method === 'POST') {
+        res.setHeader('Access-Control-Allow-Origin', cors['Access-Control-Allow-Origin']);
+        if (!webCallAuthOk(req)) {
+          res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Unauthorized' }));
+          return;
+        }
+        let raw;
+        try {
+          raw = await readBody(req, 8192);
+        } catch (e) {
+          res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: e.message }));
+          return;
+        }
+        let body;
+        try {
+          body = JSON.parse(raw || '{}');
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Invalid JSON' }));
+          return;
+        }
+        await handleSipTest(body, res);
+        return;
+      }
+
+      if (route === '/api/sip-profiles' && req.method === 'GET') {
+        res.setHeader('Access-Control-Allow-Origin', cors['Access-Control-Allow-Origin']);
+        await handleSipProfilesGet(res);
+        return;
+      }
+
+      if (route === '/api/sip-profiles' && req.method === 'POST') {
+        res.setHeader('Access-Control-Allow-Origin', cors['Access-Control-Allow-Origin']);
+        if (!webCallAuthOk(req)) {
+          res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Unauthorized' }));
+          return;
+        }
+        let raw;
+        try {
+          raw = await readBody(req, 16384);
+        } catch (e) {
+          res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: e.message }));
+          return;
+        }
+        let body;
+        try {
+          body = JSON.parse(raw || '{}');
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Invalid JSON' }));
+          return;
+        }
+        await handleSipProfilesPost(body, res);
+        return;
+      }
+
+      if (route === '/api/sip-profiles' && req.method === 'DELETE') {
+        res.setHeader('Access-Control-Allow-Origin', cors['Access-Control-Allow-Origin']);
+        if (!webCallAuthOk(req)) {
+          res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Unauthorized' }));
+          return;
+        }
+        const delId = url.searchParams.get('id');
+        handleSipProfilesDelete(delId, res);
+        return;
+      }
+
+      if (route === '/api/call' && req.method === 'POST') {
+        Object.assign(cors, { 'Content-Type': 'application/json; charset=utf-8' });
+        if (!webCallAuthOk(req)) {
+          res.writeHead(401, { ...cors, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Unauthorized — задайте WEB_CALL_SECRET и заголовок Authorization: Bearer …' }));
+          return;
+        }
+        let raw;
+        try {
+          raw = await readBody(req, 131072);
+        } catch (e) {
+          res.writeHead(413, { ...cors, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: e.message }));
+          return;
+        }
+        let body;
+        try {
+          body = JSON.parse(raw || '{}');
+        } catch {
+          res.writeHead(400, { ...cors, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Неверный JSON' }));
+          return;
+        }
+        res.setHeader('Access-Control-Allow-Origin', cors['Access-Control-Allow-Origin']);
+        if (!client) {
+          res.writeHead(503, { ...cors, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(
+            JSON.stringify({
+              error:
+                'ARI ещё не готов. Подождите, пока Asterisk полностью запустится, затем повторите звонок.'
+            })
+          );
+          return;
+        }
+        await handleOutboundCall(client, body, res);
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    } catch (e) {
+      log('HTTP handler error', e);
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+  });
+
+  server.listen(httpPort, '0.0.0.0', () => {
+    log('HTTP UI + health on', httpPort, '(откройте http://localhost:' + httpPort + '/)');
+    log('ARI подключается в фоне; страницы и /api/sip-test доступны сразу.');
+    void connectAriLoop();
+  });
+
+  process.on('SIGTERM', () => process.exit(0));
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

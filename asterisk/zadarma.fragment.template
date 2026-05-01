@@ -1,0 +1,60 @@
+; Фрагмент Zadarma: __SIP_LOGIN__, __SIP_PASSWORD__, __ZADARMA_SIP_HOST__
+; Официальные примеры: https://zadarma.com/en/support/instructions/asteriskpjsip/
+; Прямой SIP-логин → sip.zadarma.com | Облако АТС (внутр. номер вида 1234-100) → pbx.zadarma.com
+; Исходящий в Asterisk: Dial(PJSIP/${EXTEN}@<endpoint>) — у нас endpoint=zadarma-endpoint (эквивалентно имени транка в инструкции).
+[zadarma-aor]
+type=aor
+contact=sip:__ZADARMA_SIP_HOST__
+qualify_frequency=60
+maximum_expiration=7200
+minimum_expiration=60
+
+[zadarma-auth]
+type=auth
+auth_type=userpass
+username=__SIP_LOGIN__
+password=__SIP_PASSWORD__
+
+[zadarma-registration]
+type=registration
+transport=transport-udp
+outbound_auth=zadarma-auth
+server_uri=sip:__ZADARMA_SIP_HOST__
+client_uri=sip:__SIP_LOGIN__@__ZADARMA_SIP_HOST__
+contact_user=__SIP_LOGIN__
+retry_interval=60
+forbidden_retry_interval=600
+; В инструкции Zadarma указано expiration=120 для регистрации.
+expiration=120
+line=yes
+endpoint=zadarma-endpoint
+
+[zadarma-endpoint]
+type=endpoint
+transport=transport-udp
+context=from-zadarma
+disallow=all
+; Как в инструкции Zadarma: alaw, ulaw
+allow=alaw,ulaw
+outbound_auth=zadarma-auth
+aors=zadarma-aor
+from_user=__SIP_LOGIN__
+from_domain=__ZADARMA_SIP_HOST__
+__CALLER_ID_LINE__
+send_pai=yes
+direct_media=no
+rtp_symmetric=yes
+force_rport=yes
+rewrite_contact=yes
+timers=yes
+100rel=yes
+
+; Входящие INVITE часто идут с региональных POP, не только с pbx/sip (иначе identify не сопоставляет endpoint).
+[zadarma-identify]
+type=identify
+endpoint=zadarma-endpoint
+match=__ZADARMA_SIP_HOST__
+match=sip.zadarma.com
+match=pbx.zadarma.com
+match=sipurifr.zadarma.com
+match=sipuriny.zadarma.com

@@ -1,0 +1,9 @@
+[general]
+enabled = yes
+pretty = yes
+
+[aiuser]
+type = user
+read_only = no
+password_format = plain
+password = __ARI_PASSWORD__

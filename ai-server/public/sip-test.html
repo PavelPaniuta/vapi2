@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SIP-профили и проверка</title>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --card: #1a2332;
+      --text: #e7ecf3;
+      --muted: #8b9aad;
+      --accent: #3d8bfd;
+      --accent-dim: #2563eb;
+      --border: #2d3a4f;
+      --danger: #f87171;
+      --ok: #4ade80;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      background: radial-gradient(1200px 600px at 20% -10%, #1e3a5f 0%, transparent 55%),
+                  radial-gradient(800px 400px at 90% 30%, #2d1f4e 0%, transparent 45%),
+                  var(--bg);
+      color: var(--text);
+      padding: 2rem 1rem;
+    }
+    .wrap { max-width: 560px; margin: 0 auto; }
+    h1 { font-size: 1.35rem; font-weight: 600; margin: 0 0 0.35rem; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); font-size: 0.9rem; margin-bottom: 1.25rem; line-height: 1.45; }
+    .sub a { color: var(--accent); }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 1.35rem 1.25rem;
+      box-shadow: 0 12px 40px rgba(0,0,0,.35);
+      margin-bottom: 1rem;
+    }
+    label {
+      display: block;
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin-bottom: 0.4rem;
+    }
+    input {
+      width: 100%;
+      padding: 0.65rem 0.75rem;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #0d1117;
+      color: var(--text);
+      font-size: 1rem;
+      margin-bottom: 1rem;
+    }
+    input:focus {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(61, 139, 253, 0.2);
+    }
+    .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; }
+    @media (max-width: 520px) { .row2 { grid-template-columns: 1fr; } }
+    button, .btn2 {
+      width: 100%;
+      padding: 0.75rem 1rem;
+      border: none;
+      border-radius: 10px;
+      font-size: 1rem;
+      font-weight: 600;
+      cursor: pointer;
+      margin-top: 0.35rem;
+    }
+    button.primary {
+      background: linear-gradient(180deg, var(--accent) 0%, var(--accent-dim) 100%);
+      color: #fff;
+    }
+    button.secondary {
+      background: #2d3a4f;
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    button.primary:hover:not(:disabled) { filter: brightness(1.06); }
+    #status {
+      margin-top: 1rem;
+      padding: 0.65rem 0.75rem;
+      border-radius: 10px;
+      font-size: 0.88rem;
+      line-height: 1.4;
+      display: none;
+      white-space: pre-wrap;
+    }
+    #status.show { display: block; }
+    #status.info { background: rgba(61, 139, 253, 0.12); border: 1px solid rgba(61, 139, 253, 0.35); }
+    #status.ok { background: rgba(74, 222, 128, 0.12); border: 1px solid rgba(74, 222, 128, 0.35); color: var(--ok); }
+    #status.err { background: rgba(248, 113, 113, 0.1); border: 1px solid rgba(248, 113, 113, 0.35); color: var(--danger); }
+    .hint { font-size: 0.82rem; color: var(--muted); margin-top: 1rem; line-height: 1.45; }
+    pre.out {
+      margin-top: 1rem;
+      padding: 0.75rem;
+      border-radius: 10px;
+      background: #0d1117;
+      border: 1px solid var(--border);
+      font-size: 0.78rem;
+      line-height: 1.4;
+      overflow-x: auto;
+      max-height: 220px;
+      overflow-y: auto;
+      display: none;
+    }
+    pre.out.show { display: block; }
+    code { font-size: 0.85em; background: #0d1117; padding: 0.1em 0.35em; border-radius: 4px; }
+    .plist { list-style: none; padding: 0; margin: 0; }
+    .plist li {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.65rem 0;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.88rem;
+    }
+    .plist li:last-child { border-bottom: none; }
+    .plist .meta { flex: 1; min-width: 180px; color: var(--muted); }
+    .plist .name { color: var(--text); font-weight: 600; }
+    .plist button.mini {
+      width: auto;
+      padding: 0.35rem 0.65rem;
+      font-size: 0.78rem;
+      margin-top: 0;
+    }
+    .edit-badge { font-size: 0.75rem; color: var(--accent); margin-bottom: 0.5rem; display: none; }
+    .edit-badge.show { display: block; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>SIP-профили</h1>
+    <p class="sub">
+      Укажите <strong>сервер SIP вручную</strong> (FQDN или IP): например <code>pbx.zadarma.com</code>, <code>sip.zadarma.com</code> или хост вашего провайдера.
+      Сохранённые профили можно выбрать на <a href="/">главной странице звонка</a>.
+      «Проверить» записывает фрагмент в Asterisk и показывает <code>pjsip show registrations</code>.
+    </p>
+
+    <div class="card" style="border-color: rgba(61, 139, 253, 0.45);">
+      <strong>Входящие на городской номер (Zadarma PBX)</strong>
+      <p class="sub" style="margin-bottom: 0;">
+        В личном кабинете в сценарии входящих звонков АТС должен быть шаг «звонить» на <strong>тот же внутренний номер / SIP-логин</strong>,
+        который зарегистрирован здесь (например <code>564813-103</code>). Иначе Asterisk не получит INVITE и телефон будет «молчать».
+        На ПК должен быть открыт входящий <strong>UDP 5060</strong> (и RTP 10000–10100) до Docker; в <code>pjsip</code> уже подставляется ваш внешний IP для NAT.
+      </p>
+    </div>
+
+    <div class="card">
+      <div id="editBadge" class="edit-badge">Редактирование сохранённого профиля</div>
+      <input type="hidden" id="profileId" value="" />
+
+      <label for="label">Название (для списка)</label>
+      <input id="label" type="text" placeholder="Мой Zadarma PBX" autocomplete="off" />
+
+      <label for="sipHost">SIP-сервер</label>
+      <input id="sipHost" type="text" placeholder="pbx.zadarma.com" required autocomplete="off" />
+
+      <div class="row2">
+        <div>
+          <label for="login">SIP-логин</label>
+          <input id="login" type="text" placeholder="564813-103" autocomplete="username" required />
+        </div>
+        <div>
+          <label for="outCid">Caller ID (исходящий номер)</label>
+          <input id="outCid" type="text" placeholder="+380914810843" autocomplete="off" />
+        </div>
+      </div>
+
+      <label for="pass">SIP-пароль</label>
+      <input id="pass" type="password" placeholder="из кабинета провайдера" autocomplete="current-password" />
+
+      <button type="button" class="secondary" id="btnSave">Сохранить профиль</button>
+      <button type="button" class="primary" id="btnTest">Проверить соединение</button>
+
+      <div id="status"></div>
+      <pre id="raw" class="out" aria-live="polite"></pre>
+      <p class="hint">
+        Пароли хранятся в файле <code>data/sip-profiles.json</code> на машине с Docker (не коммитьте в git).
+        При <code>WEB_CALL_SECRET</code>: <code>localStorage.setItem('webCallToken','…')</code>.
+      </p>
+    </div>
+
+    <div class="card">
+      <h2 style="font-size:1rem;margin:0 0 0.75rem;font-weight:600;">Сохранённые профили</h2>
+      <ul class="plist" id="plist"></ul>
+      <p class="hint" id="plistEmpty" style="display:none;">Пока нет сохранённых профилей.</p>
+    </div>
+  </div>
+  <script>
+    const statusEl = document.getElementById('status');
+    const rawEl = document.getElementById('raw');
+    const plistEl = document.getElementById('plist');
+    const plistEmpty = document.getElementById('plistEmpty');
+    const editBadge = document.getElementById('editBadge');
+
+    function authHeaders() {
+      const h = { 'Content-Type': 'application/json' };
+      const t = localStorage.getItem('webCallToken');
+      if (t) h['Authorization'] = 'Bearer ' + t;
+      return h;
+    }
+
+    function showStatus(kind, text) {
+      statusEl.className = 'show ' + (kind === 'error' ? 'err' : kind === 'ok' ? 'ok' : 'info');
+      statusEl.textContent = text;
+    }
+
+    function clearEditState() {
+      document.getElementById('profileId').value = '';
+      editBadge.classList.remove('show');
+    }
+
+    function loadIntoForm(p) {
+      document.getElementById('profileId').value = p.id;
+      document.getElementById('label').value = p.label || '';
+      document.getElementById('sipHost').value = p.sipHost || '';
+      document.getElementById('login').value = p.sipLogin || '';
+      document.getElementById('outCid').value = p.outboundCallerId || '';
+      document.getElementById('pass').value = '';
+      editBadge.classList.add('show');
+    }
+
+    async function refreshList() {
+      try {
+        const r = await fetch('/api/sip-profiles');
+        const j = await r.json();
+        const profiles = j.profiles || [];
+        plistEl.innerHTML = '';
+        plistEmpty.style.display = profiles.length ? 'none' : 'block';
+        for (const p of profiles) {
+          const li = document.createElement('li');
+          const name = document.createElement('span');
+          name.className = 'name';
+          name.textContent = p.label || p.sipLogin;
+          const meta = document.createElement('span');
+          meta.className = 'meta';
+          meta.textContent = p.sipLogin + ' @ ' + p.sipHost + (p.hasPassword ? '' : ' (нет пароля)');
+          const bLoad = document.createElement('button');
+          bLoad.className = 'mini secondary';
+          bLoad.type = 'button';
+          bLoad.textContent = 'В форму';
+          bLoad.onclick = () => loadIntoForm(p);
+          const bDel = document.createElement('button');
+          bDel.className = 'mini secondary';
+          bDel.type = 'button';
+          bDel.textContent = 'Удалить';
+          bDel.onclick = async () => {
+            if (!confirm('Удалить профиль «' + (p.label || p.sipLogin) + '»?')) return;
+            const dr = await fetch('/api/sip-profiles?id=' + encodeURIComponent(p.id), {
+              method: 'DELETE',
+              headers: authHeaders()
+            });
+            if (!dr.ok) {
+              const d = await dr.json().catch(() => ({}));
+              alert(d.error || dr.status);
+              return;
+            }
+            if (document.getElementById('profileId').value === p.id) clearEditState();
+            refreshList();
+          };
+          li.appendChild(name);
+          li.appendChild(meta);
+          li.appendChild(bLoad);
+          li.appendChild(bDel);
+          plistEl.appendChild(li);
+        }
+      } catch {
+        plistEl.innerHTML = '';
+        plistEmpty.style.display = 'block';
+      }
+    }
+
+    document.getElementById('btnSave').addEventListener('click', async () => {
+      const sipHost = document.getElementById('sipHost').value.trim();
+      const sipLogin = document.getElementById('login').value.trim();
+      const sipPassword = document.getElementById('pass').value;
+      const label = document.getElementById('label').value.trim();
+      const outboundCallerId = document.getElementById('outCid').value.trim();
+      const id = document.getElementById('profileId').value.trim();
+
+      const payload = { label, sipHost, sipLogin, outboundCallerId };
+      if (id) payload.id = id;
+      if (sipPassword || !id) payload.sipPassword = sipPassword;
+
+      showStatus('info', 'Сохраняю…');
+      try {
+        const res = await fetch('/api/sip-profiles', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || 'HTTP ' + res.status);
+        showStatus('ok', 'Профиль сохранён. Выберите его на главной при звонке.');
+        document.getElementById('profileId').value = data.profile.id;
+        editBadge.classList.add('show');
+        document.getElementById('pass').value = '';
+        refreshList();
+      } catch (e) {
+        showStatus('error', e.message || String(e));
+      }
+    });
+
+    document.getElementById('btnTest').addEventListener('click', async () => {
+      const sipHost = document.getElementById('sipHost').value.trim();
+      const sipLogin = document.getElementById('login').value.trim();
+      const sipPassword = document.getElementById('pass').value;
+      rawEl.classList.remove('show');
+      rawEl.textContent = '';
+      showStatus('info', 'Пишу конфиг и перезагружаю PJSIP…');
+      try {
+        const res = await fetch('/api/sip-test', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({ sipLogin, sipPassword, sipHost })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || 'HTTP ' + res.status);
+        if (data.dockerError) {
+          showStatus('error', data.dockerError + (data.hint ? '\n\n' + data.hint : ''));
+          return;
+        }
+        if (data.registrationsOutput) {
+          rawEl.textContent = data.registrationsOutput.trim();
+          rawEl.classList.add('show');
+        }
+        showStatus(data.ok ? 'ok' : 'error', data.message || (data.ok ? 'Готово.' : 'Проверьте вывод ниже.'));
+      } catch (e) {
+        showStatus('error', e.message || String(e));
+      }
+    });
+
+    refreshList();
+  </script>
+</body>
+</html>

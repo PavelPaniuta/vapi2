@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Исходящий звонок · AI</title>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --card: #1a2332;
+      --text: #e7ecf3;
+      --muted: #8b9aad;
+      --accent: #3d8bfd;
+      --accent-dim: #2563eb;
+      --border: #2d3a4f;
+      --danger: #f87171;
+      --ok: #4ade80;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      background: radial-gradient(1200px 600px at 20% -10%, #1e3a5f 0%, transparent 55%),
+                  radial-gradient(800px 400px at 90% 30%, #2d1f4e 0%, transparent 45%),
+                  var(--bg);
+      color: var(--text);
+      padding: 2rem 1rem;
+    }
+    .wrap {
+      max-width: 440px;
+      margin: 0 auto;
+    }
+    h1 {
+      font-size: 1.35rem;
+      font-weight: 600;
+      margin: 0 0 0.35rem;
+      letter-spacing: -0.02em;
+    }
+    .sub {
+      color: var(--muted);
+      font-size: 0.9rem;
+      margin-bottom: 1.5rem;
+      line-height: 1.45;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 1.35rem 1.25rem;
+      box-shadow: 0 12px 40px rgba(0,0,0,.35);
+    }
+    label {
+      display: block;
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin-bottom: 0.4rem;
+    }
+    input, textarea, select {
+      width: 100%;
+      padding: 0.65rem 0.75rem;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #0d1117;
+      color: var(--text);
+      font-size: 1rem;
+      margin-bottom: 1rem;
+    }
+    input:focus, textarea:focus, select:focus {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(61, 139, 253, 0.2);
+    }
+    textarea {
+      min-height: 120px;
+      resize: vertical;
+      line-height: 1.45;
+    }
+    button {
+      width: 100%;
+      padding: 0.75rem 1rem;
+      border: none;
+      border-radius: 10px;
+      font-size: 1rem;
+      font-weight: 600;
+      cursor: pointer;
+      background: linear-gradient(180deg, var(--accent) 0%, var(--accent-dim) 100%);
+      color: #fff;
+      margin-top: 0.25rem;
+    }
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    button:hover:not(:disabled) {
+      filter: brightness(1.06);
+    }
+    #status {
+      margin-top: 1rem;
+      padding: 0.65rem 0.75rem;
+      border-radius: 10px;
+      font-size: 0.88rem;
+      line-height: 1.4;
+      display: none;
+    }
+    #status.show { display: block; }
+    #status.info { background: rgba(61, 139, 253, 0.12); border: 1px solid rgba(61, 139, 253, 0.35); }
+    #status.ok { background: rgba(74, 222, 128, 0.12); border: 1px solid rgba(74, 222, 128, 0.35); color: var(--ok); }
+    #status.err { background: rgba(248, 113, 113, 0.1); border: 1px solid rgba(248, 113, 113, 0.35); color: var(--danger); }
+    .hint {
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin-top: 1rem;
+      line-height: 1.45;
+    }
+    code { font-size: 0.85em; background: #0d1117; padding: 0.1em 0.35em; border-radius: 4px; }
+    .sip-banner {
+      margin-bottom: 1rem;
+      padding: 0.85rem 1rem;
+      border-radius: 12px;
+      font-size: 0.88rem;
+      line-height: 1.5;
+      border: 1px solid var(--border);
+      background: rgba(248, 113, 113, 0.08);
+      color: var(--text);
+    }
+    .sip-banner strong { color: var(--danger); }
+    .sip-state {
+      margin-bottom: 0.75rem;
+      font-size: 0.82rem;
+      color: var(--muted);
+      line-height: 1.45;
+    }
+    .sip-state.bad { color: var(--danger); }
+    .sip-state.good { color: var(--ok); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Звонок с AI</h1>
+    <p class="sub">Укажите номер в международном формате. Выберите сохранённый SIP-профиль или оставьте «текущий Asterisk» (.env). Настройка профилей: <a href="/sip-test.html" style="color:var(--accent);">/sip-test.html</a></p>
+    <div class="sip-banner">
+      <strong>Нет звонка на телефон?</strong> Откройте лог <code>vapi2-asterisk</code> и найдите
+      <code>PJSIP_EFAILEDCREDENTIAL</code> или <code>401</code> — Zadarma <strong>отклоняет SIP-логин или пароль</strong>.
+      В <code>.env</code> должны быть <code>SIP_LOGIN</code> и <code>SIP_PASSWORD</code> из кабинета Zadarma (раздел SIP / IP-телефония), это <em>не</em> пароль от входа на сайт.
+      После правки выполните <code>docker compose down</code> и <code>docker compose up --build</code>.
+      Проверка: <code>docker exec -it vapi2-asterisk asterisk -rx "pjsip show registrations"</code> — должно быть <strong>Registered</strong>.
+    </div>
+    <p class="sip-state" id="sipState"></p>
+    <div class="card">
+      <form id="f">
+        <label for="sipProfile">Исходящий SIP-профиль</label>
+        <select id="sipProfile" name="sipProfile">
+          <option value="">Текущий Asterisk (.env / без смены учётки)</option>
+        </select>
+
+        <label for="num">Номер телефона</label>
+        <input id="num" name="num" type="tel" placeholder="380936501751 или 8888 (эхо)" autocomplete="tel" required />
+        <p class="hint" style="margin-top:-0.6rem; margin-bottom:0.9rem;">
+          Можно набирать с <code>+</code> и пробелами — оставим только цифры.
+          От 3 до 15 цифр: короткие — это <strong>тест на стороне Zadarma</strong>
+          (например <code>8888</code> — эхо/проверка маршрутизации).
+        </p>
+
+        <label for="prompt">Системный промпт (роль, стиль, цель разговора)</label>
+        <textarea id="prompt" name="prompt" placeholder="Ты вежливый менеджер по продажам компании Acme. Говори по-русски, коротко и по делу. Цель — выяснить, нужна ли услуга интернет-телефонии, и записать на демо."></textarea>
+
+        <label for="greeting">Приветствие (фраза, которую AI скажет первым)</label>
+        <textarea id="greeting" name="greeting" placeholder="Здравствуйте! Меня зовут Анна, я звоню из компании Acme — есть пара минут?"></textarea>
+
+        <button type="submit" id="btn">Позвонить</button>
+      </form>
+      <div id="status"></div>
+      <p class="hint">Если выбран профиль — перед звонком Asterisk перезагрузит PJSIP с его логином/сервером (несколько секунд). Номер: <code>380…</code> с кодом страны. Нужен <strong>Registered</strong>; Caller ID можно задать в профиле на странице SIP.</p>
+    </div>
+  </div>
+  <script>
+    const statusEl = document.getElementById('status');
+    const sipStateEl = document.getElementById('sipState');
+    const btn = document.getElementById('btn');
+    const sipProfileEl = document.getElementById('sipProfile');
+
+    async function loadSipProfiles() {
+      const saved = localStorage.getItem('lastSipProfileId') || '';
+      try {
+        const r = await fetch('/api/sip-profiles');
+        const j = await r.json();
+        const profiles = j.profiles || [];
+        sipProfileEl.innerHTML =
+          '<option value="">Текущий Asterisk (.env / без смены учётки)</option>';
+        for (const p of profiles) {
+          const o = document.createElement('option');
+          o.value = p.id;
+          o.textContent = (p.label || p.sipLogin) + ' — ' + p.sipHost;
+          sipProfileEl.appendChild(o);
+        }
+        if (saved && [...sipProfileEl.options].some((x) => x.value === saved)) {
+          sipProfileEl.value = saved;
+        }
+      } catch {
+        sipProfileEl.innerHTML =
+          '<option value="">Текущий Asterisk (.env / без смены учётки)</option>';
+      }
+    }
+    sipProfileEl.addEventListener('change', () => {
+      localStorage.setItem('lastSipProfileId', sipProfileEl.value);
+    });
+
+    async function refreshSipStatus() {
+      try {
+        const r = await fetch('/api/sip-status');
+        const j = await r.json();
+        sipStateEl.className = 'sip-state';
+        if (j.error) {
+          sipStateEl.textContent = 'SIP: не удалось опросить ARI — ' + j.error;
+          return;
+        }
+        let regPart = '';
+        if (j.registration) {
+          if (j.registration.dockerError) {
+            regPart =
+              'Регистрация Zadarma: не проверена (' +
+              j.registration.dockerError +
+              '). ';
+          } else if (j.registration.ok) {
+            sipStateEl.classList.add('good');
+            regPart = 'Регистрация Zadarma: Registered — исходящие возможны. ';
+          } else {
+            sipStateEl.classList.add('bad');
+            regPart =
+              'Регистрация Zadarma: НЕТ (будет ошибка при звонке). Откройте /sip-test.html — логин и пароль из кабинета («Підключення за SIP»), режим sip или pbx. ';
+          }
+        }
+        sipStateEl.textContent =
+          regPart +
+          'Транк ARI: ' +
+          j.trunk +
+          (j.found ? ' — state: ' + (j.state || '?') : ' — endpoint не найден') +
+          (j.channel_ids && j.channel_ids.length ? ' — активных каналов: ' + j.channel_ids.length : '');
+      } catch {
+        sipStateEl.textContent = '';
+        sipStateEl.className = 'sip-state';
+      }
+    }
+    loadSipProfiles();
+    refreshSipStatus();
+    setInterval(refreshSipStatus, 15000);
+
+    function showStatus(kind, text) {
+      statusEl.className = 'show ' + (kind === 'error' ? 'err' : kind === 'ok' ? 'ok' : 'info');
+      statusEl.textContent = text;
+    }
+
+    /* Восстанавливаем прошлые промпт/приветствие, чтобы не вводить заново. */
+    document.getElementById('prompt').value = localStorage.getItem('lastPrompt') || '';
+    document.getElementById('greeting').value = localStorage.getItem('lastGreeting') || '';
+
+    document.getElementById('f').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const num = document.getElementById('num').value.trim();
+      const prompt = document.getElementById('prompt').value.trim();
+      const greeting = document.getElementById('greeting').value.trim();
+      btn.disabled = true;
+      showStatus('info', 'Отправляю запрос на Asterisk…');
+      localStorage.setItem('lastPrompt', prompt);
+      localStorage.setItem('lastGreeting', greeting);
+
+      try {
+        const headers = { 'Content-Type': 'application/json' };
+        const t = localStorage.getItem('webCallToken');
+        if (t) headers['Authorization'] = 'Bearer ' + t;
+
+        const profileId = document.getElementById('sipProfile').value.trim();
+        const payload = {
+          number: num,
+          prompt: prompt || undefined,
+          greeting: greeting || undefined
+        };
+        if (profileId) payload.profileId = profileId;
+
+        const res = await fetch('/api/call', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || data.message || ('HTTP ' + res.status));
+        }
+        showStatus('ok', data.message || 'Запрос принят.');
+        refreshSipStatus();
+      } catch (err) {
+        showStatus('error', err.message || String(err));
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
