@@ -156,11 +156,21 @@
           <option value="">Текущий Asterisk (.env / без смены учётки)</option>
         </select>
 
+        <label for="voiceProvider">Голосовой движок</label>
+        <select id="voiceProvider" name="voiceProvider">
+          <option value="openai">OpenAI Realtime — промпт и приветствие с этой формы</option>
+          <option value="vapi">Vapi — ассистент из кабинета Vapi (звонок всё равно через Asterisk / SIP)</option>
+        </select>
+        <p class="hint" style="margin-top:-0.6rem; margin-bottom:0.9rem;">
+          В режиме <strong>Vapi</strong> в линию идёт аудио по WebSocket согласно
+          <a href="https://docs.vapi.ai/calls/websocket-transport" target="_blank" rel="noopener" style="color:var(--accent);">доке Vapi</a>.
+          Роль и голос настраиваются в дашборде Vapi; ключи — <code>VAPI_PRIVATE_KEY</code> и <code>VAPI_ASSISTANT_ID</code> в <code>.env</code>.
+        </p>
+
         <label for="lang">Язык разговора</label>
         <select id="lang" name="lang"></select>
         <p class="hint" style="margin-top:-0.6rem; margin-bottom:0.9rem;">
-          На этом языке AI будет говорить и распознавать речь. Если собеседник перейдёт на другой язык —
-          AI вежливо вернёт разговор обратно.
+          Для <strong>OpenAI</strong>: язык в системном промпте и транскрипции. Для <strong>Vapi</strong>: задаётся в настройках ассистента в Vapi.
         </p>
 
         <label for="num">Номер телефона</label>
@@ -221,6 +231,13 @@
     }
     sipProfileEl.addEventListener('change', () => {
       localStorage.setItem('lastSipProfileId', sipProfileEl.value);
+    });
+
+    const voiceProviderEl = document.getElementById('voiceProvider');
+    const savedVp = localStorage.getItem('lastVoiceProvider') || 'openai';
+    if (savedVp === 'vapi' || savedVp === 'openai') voiceProviderEl.value = savedVp;
+    voiceProviderEl.addEventListener('change', () => {
+      localStorage.setItem('lastVoiceProvider', voiceProviderEl.value);
     });
 
     const langEl = document.getElementById('lang');
@@ -305,11 +322,13 @@
       const prompt = document.getElementById('prompt').value.trim();
       const greeting = document.getElementById('greeting').value.trim();
       const language = (langEl.value || 'ru').trim();
+      const voiceProvider = (voiceProviderEl.value || 'openai').trim();
       btn.disabled = true;
       showStatus('info', 'Отправляю запрос на Asterisk…');
       localStorage.setItem('lastPrompt', prompt);
       localStorage.setItem('lastGreeting', greeting);
       localStorage.setItem('lastLang', language);
+      localStorage.setItem('lastVoiceProvider', voiceProvider);
 
       try {
         const headers = { 'Content-Type': 'application/json' };
@@ -321,7 +340,8 @@
           number: num,
           prompt: prompt || undefined,
           greeting: greeting || undefined,
-          language
+          language,
+          voiceProvider
         };
         if (profileId) payload.profileId = profileId;
 

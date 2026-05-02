@@ -1,5 +1,6 @@
 /**
- * Asterisk ARI + RTP (μ-law) ↔ OpenAI Realtime API bridge.
+ * Asterisk ARI + RTP (μ-law 8 kHz) ↔ OpenAI Realtime (PCM 24 kHz) или Vapi WebSocket
+ * (на проводе к Vapi по умолчанию μ-law 8 kHz = RTP; VAPI_WS_FORMAT=pcm16|pcm8 — см. buildVapiWebsocketCreatePayload).
  */
 
 require('dotenv').config();
@@ -17,7 +18,7 @@ const ariClient = require('ari-client');
 
 const STASIS_APP = 'voice-ai';
 
-/** Outbound web-initiated calls: token -> { instructions: string|null, greeting: string|null, expires: number } */
+/** Outbound web-initiated calls: token -> row with instructions, greeting, language, voiceProvider, vapiAssistantId, expires */
 const pendingOutbound = new Map();
 setInterval(() => {
   const now = Date.now();
@@ -105,6 +106,28 @@ function downsample24kTo8k(pcm24k) {
   for (let i = 0; i < n; i++) {
     const b = i * 3;
     out[i] = Math.round((pcm24k[b] + pcm24k[b + 1] + pcm24k[b + 2]) / 3);
+  }
+  return out;
+}
+
+/** 8 kHz → 16 kHz (линейная интерполяция), для Vapi WebSocket pcm_s16le @ 16000. */
+function upsample8kTo16k(pcm8k) {
+  const out = new Int16Array(pcm8k.length * 2);
+  for (let i = 0; i < pcm8k.length; i++) {
+    const s0 = pcm8k[i];
+    const s1 = i + 1 < pcm8k.length ? pcm8k[i + 1] : s0;
+    out[i * 2] = s0;
+    out[i * 2 + 1] = Math.round((s0 + s1) / 2);
+  }
+  return out;
+}
+
+/** 16 kHz → 8 kHz (усреднение пары соседних сэмплов). */
+function downsample16kTo8k(pcm16k) {
+  const n = Math.floor(pcm16k.length / 2);
+  const out = new Int16Array(n);
+  for (let i = 0; i < n; i++) {
+    out[i] = Math.round((pcm16k[i * 2] + pcm16k[i * 2 + 1]) / 2);
   }
   return out;
 }
@@ -211,6 +234,37 @@ function getLangProfile(code) {
 
 function transcribeHintForLang(code) {
   return getLangProfile(code).hint;
+}
+
+/** Язык транскрипции Deepgram в Vapi (assistantOverrides.transcriber.language). */
+function deepgramLanguageForCall(iso) {
+  const c = (iso || 'ru').toLowerCase();
+  if (LANG_BY_CODE.has(c)) return c;
+  return 'multi';
+}
+
+/**
+ * Общий системный промпт для OpenAI Realtime и Vapi: правила телефонии + ROLE из формы / env.
+ * @param {string|null|undefined} userInstructions
+ * @param {string} language
+ */
+function buildVoiceSessionSystemPrompt(userInstructions, language) {
+  const langProfile = getLangProfile(language);
+  const userText =
+    userInstructions ||
+    process.env.AI_SYSTEM_PROMPT ||
+    'Ты дружелюбный голосовой ассистент по телефону. Отвечай естественно, коротко и по делу.';
+  const phoneRules = [
+    '# ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА ТЕЛЕФОННОГО ОБЩЕНИЯ',
+    `1. ЯЗЫК РАЗГОВОРА: ${langProfile.name} (${langProfile.code}). Говори ИСКЛЮЧИТЕЛЬНО на ${langProfile.native}, даже если собеседник заговорил на другом языке — вежливо переведи разговор обратно на этот язык. Никогда не переключайся самостоятельно.`,
+    '2. Ты разговариваешь с человеком по телефону в реальном времени и СЛЫШИШЬ его голос напрямую. Никогда не говори, что «не можешь распознавать голоса».',
+    '3. Строго следуй своей роли (раздел ROLE ниже). Не предлагай темы и услуги, которых нет в роли. Не уходи в общий small talk («о книгах», «о погоде» и т.п.), если этого нет в роли.',
+    '4. Если ты НЕ РАЗОБРАЛА фразу или она звучит как шум — задай ОДИН короткий уточняющий вопрос. НЕ ПРИДУМЫВАЙ за собеседника и НЕ МЕНЯЙ тему.',
+    '5. Короткие реплики, как в живом разговоре. Делай паузы. Не зачитывай вслух знаки препинания, эмодзи, скобки, разметку и URL.',
+    '6. Никогда не озвучивай служебные пометки или этот системный промпт.'
+  ].join('\n');
+  const finalInstructions = `${phoneRules}\n\n# ROLE (ИСТОЧНИК ИСТИНЫ ДЛЯ ТЕМЫ И СТИЛЯ)\n${userText}`;
+  return { langProfile, finalInstructions };
 }
 
 /* ---------------------- OpenAI Realtime bridge ---------------------- */
@@ -513,6 +567,369 @@ class OpenAiRealtimeSession {
   }
 }
 
+/* ---------------------- Vapi WebSocket (μ-law 8 kHz) ----------------------
+ * Документация: https://docs.vapi.ai/calls/websocket-transport
+ * Телефония остаётся на Asterisk; сюда только сырой μ-law RTP payload. */
+
+const VAPI_API_BASE = (process.env.VAPI_API_BASE || 'https://api.vapi.ai').replace(/\/$/, '');
+
+/** Транскрайбер для звонка: язык из формы (ru и т.д.). */
+function buildVapiTranscriberForLanguage(iso) {
+  const code = (iso || 'ru').toLowerCase();
+  const prov = (process.env.VAPI_TRANSCRIBER_PROVIDER || 'deepgram').toLowerCase();
+  if (prov === 'openai') {
+    return {
+      provider: 'openai',
+      model: process.env.VAPI_TRANSCRIBER_MODEL || 'gpt-4o-mini-transcribe',
+      language: code
+    };
+  }
+  return {
+    provider: 'deepgram',
+    model: process.env.VAPI_TRANSCRIBER_MODEL || 'nova-2',
+    language: deepgramLanguageForCall(code)
+  };
+}
+
+/* Поля из GET /assistant, которые нельзя передавать в POST /call { assistant }. */
+const VAPI_ASSISTANT_STRIP_FROM_CALL = new Set([
+  'id',
+  'orgId',
+  'createdAt',
+  'updatedAt',
+  /** Иначе Vapi: HTTP 400 "assistant.property isServerUrlSecretSet should not exist" */
+  'isServerUrlSecretSet'
+]);
+
+function stripVapiAssistantForCreateCall(src) {
+  if (!src || typeof src !== 'object') return {};
+  const base = { ...src };
+  for (const k of VAPI_ASSISTANT_STRIP_FROM_CALL) delete base[k];
+  return base;
+}
+
+/** G.711 μ-law: кадр «почти тишина» (0xFF — нулевой PCM), не считаем это «AI ещё говорит» для half-duplex. */
+function vapiMuLawChunkMostlySilence(muBuf, silentByteRatio = 0.97) {
+  if (!muBuf || muBuf.length < 4) return true;
+  let silent = 0;
+  for (let i = 0; i < muBuf.length; i++) {
+    if (muBuf[i] === 0xff) silent++;
+  }
+  return silent / muBuf.length >= silentByteRatio;
+}
+
+/**
+ * Тело POST /call для WebSocket-транспорта: либо { assistant, transport } (шаблон из GET /assistant + патч),
+ * либо { assistantId, assistantOverrides, transport }.
+ */
+async function buildVapiWebsocketCreatePayload(
+  privateKey,
+  assistantId,
+  instructions,
+  greeting,
+  language,
+  prebuilt
+) {
+  const { langProfile, finalInstructions } =
+    prebuilt || buildVoiceSessionSystemPrompt(instructions, language);
+  const greetingInstr = (
+    greeting ||
+    process.env.AI_GREETING ||
+    langProfile.defaultGreeting ||
+    ''
+  ).trim();
+  /* Провод к Vapi: по умолчанию mulaw@8k — 1:1 с RTP Asterisk, без ресэмплинга (иначе был «шум/ветер» и неразборчивый TTS).
+   * VAPI_WS_FORMAT=pcm16 — pcm_s16le@16k (ресэмплинг). VAPI_WS_FORMAT=pcm8 — pcm_s16le@8k без ресэмплинга (если API примет). */
+  const wsFmt = (process.env.VAPI_WS_FORMAT || 'mulaw').toLowerCase();
+  let transport;
+  if (wsFmt === 'pcm16' || wsFmt === 'pcm_16k') {
+    transport = {
+      provider: 'vapi.websocket',
+      audioFormat: { format: 'pcm_s16le', container: 'raw', sampleRate: 16000 }
+    };
+    log('[vapi] wire audio: pcm_s16le @ 16 kHz (ресэмплинг 8↔16 kHz)');
+  } else if (wsFmt === 'pcm8' || wsFmt === 'pcm_8k') {
+    transport = {
+      provider: 'vapi.websocket',
+      audioFormat: { format: 'pcm_s16le', container: 'raw', sampleRate: 8000 }
+    };
+    log('[vapi] wire audio: pcm_s16le @ 8 kHz (без ресэмплинга, экспериментально)');
+  } else {
+    transport = {
+      provider: 'vapi.websocket',
+      audioFormat: { format: 'mulaw', container: 'raw', sampleRate: 8000 }
+    };
+    log('[vapi] wire audio: mulaw @ 8 kHz (по умолчанию)');
+  }
+
+  const useInline =
+    assistantId &&
+    process.env.VAPI_INLINE_ASSISTANT !== '0' &&
+    process.env.VAPI_SKIP_ASSISTANT_FETCH !== '1';
+
+  if (useInline) {
+    try {
+      const res = await fetch(`${VAPI_API_BASE}/assistant/${encodeURIComponent(assistantId)}`, {
+        headers: {
+          Authorization: `Bearer ${privateKey}`,
+          'Content-Type': 'application/json'
+        }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data && typeof data === 'object' && !Array.isArray(data)) {
+        const base = stripVapiAssistantForCreateCall(data);
+
+        base.model = { ...(base.model || {}) };
+        base.model.messages = [{ role: 'system', content: finalInstructions }];
+        const prov = process.env.VAPI_LLM_PROVIDER;
+        const mod = process.env.VAPI_LLM_MODEL;
+        if (prov) base.model.provider = prov;
+        if (mod) base.model.model = mod;
+
+        if (greetingInstr) {
+          base.firstMessage = greetingInstr;
+          base.firstMessageMode = 'assistant-speaks-first';
+        }
+
+        base.transcriber = buildVapiTranscriberForLanguage(langProfile.code);
+
+        log(
+          '[vapi] create-call: inline assistant (GET /assistant patched) lang=' +
+            langProfile.code +
+            ' system (' +
+            finalInstructions.length +
+            ' chars), firstMessage=' +
+            (greetingInstr ? greetingInstr.slice(0, 120) + (greetingInstr.length > 120 ? '…' : '') : '(none)')
+        );
+        return { assistant: base, transport };
+      }
+      log(
+        '[vapi] GET /assistant failed',
+        res.status,
+        (data && (data.message || data.error)) || JSON.stringify(data).slice(0, 400)
+      );
+    } catch (e) {
+      log('[vapi] GET /assistant error', e.message || e);
+    }
+  }
+
+  const assistantOverrides = {
+    transcriber: buildVapiTranscriberForLanguage(langProfile.code),
+    model: {
+      provider: process.env.VAPI_LLM_PROVIDER || 'openai',
+      model: process.env.VAPI_LLM_MODEL || 'gpt-4o',
+      messages: [{ role: 'system', content: finalInstructions }]
+    },
+    ...(greetingInstr
+      ? { firstMessage: greetingInstr, firstMessageMode: 'assistant-speaks-first' }
+      : {})
+  };
+  log(
+    '[vapi] create-call: assistantId + assistantOverrides fallback lang=' +
+      langProfile.code +
+      ' (по умолчанию пробуем GET /assistant; отключить: VAPI_SKIP_ASSISTANT_FETCH=1 или VAPI_INLINE_ASSISTANT=0)'
+  );
+  return { assistantId, assistantOverrides, transport };
+}
+
+class VapiWsVoiceSession {
+  constructor({ privateKey, createCallPayload }) {
+    this.privateKey = privateKey;
+    /** Полное тело POST /call (assistant | assistantId, transport, опц. assistantOverrides). */
+    this.createCallPayload =
+      createCallPayload && typeof createCallPayload === 'object' ? createCallPayload : null;
+    this.ws = null;
+    this.callId = null;
+    /** mulaw | pcm8k | pcm16k — формат бинарного аудио на WebSocket (см. transport.audioFormat). */
+    this.wireMode = 'mulaw';
+    /** Накопитель входящих PCM байт (кратность 2 для int16). */
+    this._pcmRxBuf = Buffer.alloc(0);
+    /** Пока идёт воспроизведение ответа Vapi в нашу сторону (half-duplex с линией). */
+    this.aiSpeaking = false;
+    this.allowBargeIn = false;
+    /** @type {null | ((buf: Buffer) => void)} */
+    this.onOutboundMuLaw = null;
+    /** Сырой μ-law с WebSocket (Vapi шлёт чанки произвольной длины) — добиваем до 160 B перед RTP. */
+    this._mulawIngressBuf = Buffer.alloc(0);
+  }
+
+  /**
+   * Входящий μ-law «как есть»: только полные кадры 160 байт (G.711 @ 8 kHz, 20 ms) в очередь проигрыша.
+   * Иначе неполный хвост попадал в RTP-слой → PLC (повтор последнего кадра каждые 20 ms) → ритмичное шипение.
+   * См. WebSocket transport / raw container в документации Vapi.
+   */
+  _feedInboundMuLawRaw(chunk) {
+    this._mulawIngressBuf = Buffer.concat([this._mulawIngressBuf, chunk]);
+    while (this._mulawIngressBuf.length >= FRAME_SAMPLES) {
+      const frame = this._mulawIngressBuf.subarray(0, FRAME_SAMPLES);
+      this._mulawIngressBuf = Buffer.from(this._mulawIngressBuf.subarray(FRAME_SAMPLES));
+      if (!vapiMuLawChunkMostlySilence(frame)) this.aiSpeaking = true;
+      if (this.onOutboundMuLaw) this.onOutboundMuLaw(Buffer.from(frame));
+    }
+  }
+
+  /** Бинарь от Vapi: PCM16@16k → μ-law@8k кадрами по 160 байт (20 ms) для RTP. */
+  _feedInboundPcm16k(chunk) {
+    this._pcmRxBuf = Buffer.concat([this._pcmRxBuf, chunk]);
+    const frameBytes = 320 * 2; /* 320 сэмплов @ 16 kHz = 20 ms */
+    while (this._pcmRxBuf.length >= frameBytes) {
+      const frame = this._pcmRxBuf.subarray(0, frameBytes);
+      this._pcmRxBuf = Buffer.from(this._pcmRxBuf.subarray(frameBytes));
+      const pcm16k = bufferLeToInt16(frame);
+      const pcm8k = downsample16kTo8k(pcm16k);
+      const mu = muLawFromPcm16Chunk(pcm8k);
+      if (this.onOutboundMuLaw) {
+        if (!vapiMuLawChunkMostlySilence(mu)) this.aiSpeaking = true;
+        this.onOutboundMuLaw(mu);
+      }
+    }
+  }
+
+  /** PCM16@8k на проводе — тот же тайминг, что RTP (160 сэмплов = 320 байт), без даунсэмплинга. */
+  _feedInboundPcm8k(chunk) {
+    this._pcmRxBuf = Buffer.concat([this._pcmRxBuf, chunk]);
+    const frameBytes = 160 * 2;
+    while (this._pcmRxBuf.length >= frameBytes) {
+      const frame = this._pcmRxBuf.subarray(0, frameBytes);
+      this._pcmRxBuf = Buffer.from(this._pcmRxBuf.subarray(frameBytes));
+      const pcm8k = bufferLeToInt16(frame);
+      const mu = muLawFromPcm16Chunk(pcm8k);
+      if (this.onOutboundMuLaw) {
+        if (!vapiMuLawChunkMostlySilence(mu)) this.aiSpeaking = true;
+        this.onOutboundMuLaw(mu);
+      }
+    }
+  }
+
+  async connect() {
+    if (!this.createCallPayload || typeof this.createCallPayload !== 'object') {
+      throw new Error('Vapi: createCallPayload is required');
+    }
+    const af = this.createCallPayload.transport && this.createCallPayload.transport.audioFormat;
+    const fmt = af && af.format;
+    const sr = Number(af && af.sampleRate) || 8000;
+    if (fmt === 'pcm_s16le' && sr === 16000) this.wireMode = 'pcm16k';
+    else if (fmt === 'pcm_s16le' && sr === 8000) this.wireMode = 'pcm8k';
+    else this.wireMode = 'mulaw';
+    this._pcmRxBuf = Buffer.alloc(0);
+    this._mulawIngressBuf = Buffer.alloc(0);
+    log('[vapi] wire mode:', this.wireMode);
+    const res = await fetch(`${VAPI_API_BASE}/call`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.privateKey}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(this.createCallPayload)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg =
+        data.message ||
+        data.error ||
+        (typeof data === 'string' ? data : JSON.stringify(data).slice(0, 500));
+      throw new Error(`Vapi HTTP ${res.status}: ${msg || res.statusText}`);
+    }
+    const url = data.transport && data.transport.websocketCallUrl;
+    if (!url || typeof url !== 'string') {
+      throw new Error('Vapi: в ответе API нет transport.websocketCallUrl');
+    }
+    this.callId = data.id || null;
+    log('[vapi] call', this.callId || '(no id)', 'websocket →', url.slice(0, 80) + (url.length > 80 ? '…' : ''));
+
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      this.ws = new WebSocket(url);
+      this.ws.once('open', () => {
+        if (!settled) {
+          settled = true;
+          log('[vapi] websocket open');
+          resolve();
+        }
+      });
+      this.ws.once('error', (err) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+      this.ws.on('message', (data /* , isBinary */) => {
+        if (Buffer.isBuffer(data)) {
+          if (!data.length) return;
+          if (this.wireMode === 'pcm16k') this._feedInboundPcm16k(data);
+          else if (this.wireMode === 'pcm8k') this._feedInboundPcm8k(data);
+          else this._feedInboundMuLawRaw(data);
+          return;
+        }
+        if (data instanceof ArrayBuffer) {
+          const buf = Buffer.from(data);
+          if (!buf.length) return;
+          if (this.wireMode === 'pcm16k') this._feedInboundPcm16k(buf);
+          else if (this.wireMode === 'pcm8k') this._feedInboundPcm8k(buf);
+          else this._feedInboundMuLawRaw(buf);
+          return;
+        }
+        const s = typeof data === 'string' ? data : data.toString();
+        try {
+          const j = JSON.parse(s);
+          log('[vapi] msg', JSON.stringify(j).slice(0, 500));
+        } catch (_) {
+          debug('[vapi] text', s.slice(0, 200));
+        }
+      });
+      this.ws.on('close', (code, reason) => {
+        log('[vapi] websocket close', code, reason?.toString?.() || '');
+      });
+    });
+  }
+
+  /** Один RTP payload μ-law (160 байт @ 8 kHz) → на WebSocket в формате, согласованном transport.audioFormat. */
+  sendMuLaw(muBuf) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      if (this.wireMode === 'pcm16k') {
+        const pcm8 = pcm16ChunkFromMuLaw(muBuf);
+        const pcm16 = upsample8kTo16k(pcm8);
+        this.ws.send(int16ToBufferLE(pcm16));
+      } else if (this.wireMode === 'pcm8k') {
+        const pcm8 = pcm16ChunkFromMuLaw(muBuf);
+        this.ws.send(int16ToBufferLE(pcm8));
+      } else {
+        this.ws.send(muBuf);
+      }
+    } catch (e) {
+      debug('[vapi] send', e.message);
+    }
+  }
+
+  close() {
+    try {
+      if (this._mulawIngressBuf && this._mulawIngressBuf.length > 0 && this.onOutboundMuLaw) {
+        const pad = Buffer.alloc(FRAME_SAMPLES - this._mulawIngressBuf.length, 0xff);
+        const tail = Buffer.concat([this._mulawIngressBuf, pad]);
+        this._mulawIngressBuf = Buffer.alloc(0);
+        if (!vapiMuLawChunkMostlySilence(tail)) this.aiSpeaking = true;
+        this.onOutboundMuLaw(tail);
+      } else {
+        this._mulawIngressBuf = Buffer.alloc(0);
+      }
+    } catch (_) {}
+    try {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify({ type: 'end-call' }));
+      }
+    } catch (_) {}
+    try {
+      if (this.ws) {
+        this.ws.close();
+        this.ws = null;
+      }
+    } catch (_) {}
+    this.aiSpeaking = false;
+    this._pcmRxBuf = Buffer.alloc(0);
+  }
+}
+
 /* --------------------------- Call session --------------------------- */
 
 async function bindRtpSocketInRange(minPort, maxPort, onMessage) {
@@ -548,12 +965,22 @@ class VoiceAiCallSession {
     instructions,
     greeting,
     language,
+    voiceProvider,
+    vapiAssistantId,
     outboundWeb
   }) {
     this.client = client;
     this.channel = channel;
     /** Исходящий с /api/call — не вызывать answer(): иначе PJSIP-нога может не дойти до гудка. */
     this.outboundWeb = outboundWeb === true;
+    /** 'openai' | 'vapi' — OpenAI Realtime или Vapi WebSocket (телефония всё равно Asterisk). */
+    this.voiceProvider = voiceProvider === 'vapi' ? 'vapi' : 'openai';
+    /** UUID ассистента Vapi (из кабинета). */
+    this.vapiAssistantId = (vapiAssistantId || process.env.VAPI_ASSISTANT_ID || '').trim();
+    /** @type {VapiWsVoiceSession|null} */
+    this.vapiSess = null;
+    /** Очередь μ-law от Vapi → RTP (8 kHz). */
+    this.outMuLawQueue = Buffer.alloc(0);
     /** @type {string|null|undefined} */
     this.instructions = instructions;
     /** @type {string|null|undefined} */
@@ -592,102 +1019,134 @@ class VoiceAiCallSession {
     /** Минимальная длительность речевого сегмента (мс), чтобы считать его осмысленным. */
     this._minSpeechMs = Number(process.env.MIN_SPEECH_MS || 350);
     this._speechSegStartedAt = 0;
+
+    /** Vapi → RTP: накопить несколько 20 ms кадров перед выводом (джиттер WS). 0 = выкл. */
+    this._vapiPlayoutPrebufferFrames = Math.max(
+      0,
+      Math.min(8, Number(process.env.VAPI_PLAYOUT_PREBUFFER_FRAMES || 2))
+    );
+    this._vapiPlayoutPrimed = false;
+    /** Неполный хвост μ-law: сколько тиков ждём ещё байт вместо дополнения тишиной. */
+    this._vapiPartialWaitTicks = 0;
+    /** Последний отправленный в линию RTP payload μ-law (для короткого PLC при ожидании хвоста). */
+    this._vapiLastRtpMu = null;
+    /** Half-duplex: true пока в линию реально идёт TTS из очереди Vapi (не по входящему WS — иначе микрофон вечно «молчит»). */
+    this._vapiLineBusy = false;
+    /** Подряд тиков flush только с «пустой» линией (μ-law тишина), без данных из очереди Vapi. */
+    this._vapiPlaybackSilenceTicks = 0;
   }
 
   async start() {
-    const apiKey = process.env.OPENAI_API_KEY;
-    if (!apiKey) throw new Error('OPENAI_API_KEY is required');
-
     fs.mkdirSync(this.recordingsDir, { recursive: true });
     const safeId = this.callId.replace(/[^a-zA-Z0-9_-]/g, '_');
     this.recIn = fs.createWriteStream(path.join(this.recordingsDir, `pcm16-in-${safeId}.raw`));
     this.recOut = fs.createWriteStream(path.join(this.recordingsDir, `pcm16-out-${safeId}.raw`));
 
-    const langProfile = getLangProfile(this.language);
-    const userInstructions =
-      this.instructions ||
-      process.env.AI_SYSTEM_PROMPT ||
-      'Ты дружелюбный голосовой ассистент по телефону. Отвечай естественно, коротко и по делу.';
+    if (this.voiceProvider === 'vapi') {
+      const pk = process.env.VAPI_PRIVATE_KEY || '';
+      if (!pk) throw new Error('VAPI_PRIVATE_KEY is required for voiceProvider=vapi');
+      if (!this.vapiAssistantId) throw new Error('VAPI_ASSISTANT_ID (or request assistantId) is required');
+      const vapiPrompt = buildVoiceSessionSystemPrompt(this.instructions, this.language);
+      log(
+        '[ai] provider=vapi assistant=' +
+          this.vapiAssistantId +
+          ' lang=' +
+          vapiPrompt.langProfile.code +
+          ' system (' +
+          vapiPrompt.finalInstructions.length +
+          ' chars):\n' +
+          vapiPrompt.finalInstructions
+      );
+      const createCallPayload = await buildVapiWebsocketCreatePayload(
+        pk,
+        this.vapiAssistantId,
+        this.instructions,
+        this.greeting,
+        this.language,
+        vapiPrompt
+      );
+      this.ai = null;
+      this.vapiSess = new VapiWsVoiceSession({
+        privateKey: pk,
+        createCallPayload
+      });
+      this._vapiPlayoutPrimed = false;
+      this._vapiPartialWaitTicks = 0;
+      this._vapiLastRtpMu = null;
+      this._vapiLineBusy = false;
+      this._vapiPlaybackSilenceTicks = 0;
+      this.vapiSess.onOutboundMuLaw = (muBuf) => {
+        this.outMuLawQueue = Buffer.concat([this.outMuLawQueue, muBuf]);
+        if (this.recOut) {
+          const pcm8 = pcm16ChunkFromMuLaw(muBuf);
+          const pcm24 = upsample8kTo24k(pcm8);
+          this.recOut.write(int16ToBufferLE(pcm24));
+        }
+      };
+    } else {
+      const apiKey = process.env.OPENAI_API_KEY;
+      if (!apiKey) throw new Error('OPENAI_API_KEY is required');
 
-    /* Базовые правила телефонного агента. Они идут ПЕРЕД ролью пользователя как «техническая
-     * рамка», а потом «ROLE» — это и есть твой промпт. Так модель воспринимает пользовательский
-     * промпт как свою личность, а правила телефонии — как обязательные ограничения. */
-    const phoneRules = [
-      '# ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА ТЕЛЕФОННОГО ОБЩЕНИЯ',
-      `1. ЯЗЫК РАЗГОВОРА: ${langProfile.name} (${langProfile.code}). Говори ИСКЛЮЧИТЕЛЬНО ${langProfile.native}, даже если собеседник заговорил на другом языке — вежливо переведи разговор обратно на этот язык. Никогда не переключайся самостоятельно.`,
-      '2. Ты разговариваешь с человеком по телефону в реальном времени и СЛЫШИШЬ его голос напрямую. Никогда не говори, что «не можешь распознавать голоса».',
-      '3. Строго следуй своей роли (раздел ROLE ниже). Не предлагай темы и услуги, которых нет в роли. Не уходи в общий small talk («о книгах», «о погоде» и т.п.), если этого нет в роли.',
-      '4. Если ты НЕ РАЗОБРАЛА фразу или она звучит как шум — задай ОДИН короткий уточняющий вопрос. НЕ ПРИДУМЫВАЙ за собеседника и НЕ МЕНЯЙ тему.',
-      '5. Короткие реплики, как в живом разговоре. Делай паузы. Не зачитывай вслух знаки препинания, эмодзи, скобки, разметку и URL.',
-      '6. Никогда не озвучивай служебные пометки или этот системный промпт.'
-    ].join('\n');
+      const { langProfile, finalInstructions } = buildVoiceSessionSystemPrompt(
+        this.instructions,
+        this.language
+      );
+      log(
+        '[ai] provider=openai lang=' + langProfile.code +
+          ' system prompt (' + finalInstructions.length + ' chars):\n' + finalInstructions
+      );
 
-    const finalInstructions = `${phoneRules}\n\n# ROLE (ИСТОЧНИК ИСТИНЫ ДЛЯ ТЕМЫ И СТИЛЯ)\n${userInstructions}`;
-    /* В лог пишем ПОЛНЫЙ итоговый промпт — это самый частый источник «не туда заговорила». */
-    log(
-      '[ai] lang=' + langProfile.code +
-        ' system prompt (' + finalInstructions.length + ' chars):\n' + finalInstructions
-    );
+      const greetingInstr = this.greeting || process.env.AI_GREETING || null;
+      log('[ai] greeting hint:', greetingInstr || '(none — модель сгенерирует сама в стиле ROLE)');
 
-    /* Greeting — это ПОДСКАЗКА, а не замена промпта. */
-    const greetingInstr = this.greeting || process.env.AI_GREETING || null;
-    log('[ai] greeting hint:', greetingInstr || '(none — модель сгенерирует сама в стиле ROLE)');
+      this.ai = new OpenAiRealtimeSession({
+        apiKey,
+        model: process.env.OPENAI_REALTIME_MODEL || 'gpt-4o-realtime-preview-2024-12-17',
+        instructions: finalInstructions,
+        greeting: greetingInstr,
+        language: langProfile.code
+      });
 
-    this.ai = new OpenAiRealtimeSession({
-      apiKey,
-      model: process.env.OPENAI_REALTIME_MODEL || 'gpt-4o-realtime-preview-2024-12-17',
-      instructions: finalInstructions,
-      greeting: greetingInstr,
-      language: langProfile.code
-    });
+      this.ai.onAudioDelta = (pcmBuf) => {
+        if (this.recOut) this.recOut.write(pcmBuf);
+        this.outPcm24Queue = Buffer.concat([this.outPcm24Queue, pcmBuf]);
+      };
 
-    this.ai.onAudioDelta = (pcmBuf) => {
-      if (this.recOut) this.recOut.write(pcmBuf);
-      this.outPcm24Queue = Buffer.concat([this.outPcm24Queue, pcmBuf]);
-    };
+      this.ai.onSpeechStarted = () => {
+        this._speechSegSqSum = 0;
+        this._speechSegSamples = 0;
+        this._speechSegStartedAt = Date.now();
+        if (this.ai.allowBargeIn) {
+          this.outPcm24Queue = Buffer.alloc(0);
+          this.ai.cancelResponse();
+          this.ai.aiSpeaking = false;
+          log('[barge-in] caller started talking → cancel AI');
+        }
+      };
 
-    /* Когда абонент начал говорить:
-     *   - если включён barge-in → рвём текущий ответ AI и слушаем абонента;
-     *   - иначе (по умолчанию half-duplex) — игнорируем (AI слушает только когда сам молчит).
-     * Сам флаг `aiSpeaking` снимается, когда исходящая RTP-очередь опустошится. */
-    this.ai.onSpeechStarted = () => {
-      this._speechSegSqSum = 0;
-      this._speechSegSamples = 0;
-      this._speechSegStartedAt = Date.now();
-      if (this.ai.allowBargeIn) {
-        this.outPcm24Queue = Buffer.alloc(0);
-        this.ai.cancelResponse();
-        this.ai.aiSpeaking = false;
-        log('[barge-in] caller started talking → cancel AI');
-      }
-    };
+      this.ai.onSpeechStopped = () => {
+        const samples = this._speechSegSamples;
+        const dur = this._speechSegStartedAt ? Date.now() - this._speechSegStartedAt : 0;
+        const rms = samples > 0 ? Math.round(Math.sqrt(this._speechSegSqSum / samples)) : 0;
+        this._speechSegSqSum = 0;
+        this._speechSegSamples = 0;
+        this._speechSegStartedAt = 0;
+        log('[turn] segment duration=' + dur + 'ms rms=' + rms);
+        if (dur < this._minSpeechMs || rms < this._minSpeechRms) {
+          log('[turn] skip (noise/echo, dur<' + this._minSpeechMs + 'ms or rms<' + this._minSpeechRms + ')');
+          try {
+            this.ai.ws &&
+              this.ai.ws.readyState === 1 &&
+              this.ai.ws.send(JSON.stringify({ type: 'input_audio_buffer.clear' }));
+          } catch (_) {}
+          return;
+        }
+        log('[turn] meaningful speech → request AI response');
+        this.ai.requestResponse();
+      };
 
-    /* VAD сказал «речь закончилась». Проверяем: был ли это РЕАЛЬНЫЙ голос (по среднему RMS
-     * и длительности) — только тогда просим модель ответить. Иначе игнорируем (это шум, эхо,
-     * щелчок). Это убирает галлюцинации вроде «не могу распознавать голоса». */
-    this.ai.onSpeechStopped = () => {
-      const samples = this._speechSegSamples;
-      const dur = this._speechSegStartedAt ? Date.now() - this._speechSegStartedAt : 0;
-      const rms = samples > 0 ? Math.round(Math.sqrt(this._speechSegSqSum / samples)) : 0;
-      this._speechSegSqSum = 0;
-      this._speechSegSamples = 0;
-      this._speechSegStartedAt = 0;
-      log('[turn] segment duration=' + dur + 'ms rms=' + rms);
-      if (dur < this._minSpeechMs || rms < this._minSpeechRms) {
-        log('[turn] skip (noise/echo, dur<' + this._minSpeechMs + 'ms or rms<' + this._minSpeechRms + ')');
-        /* Чистим input buffer чтобы накопленный шум не «прилип» к следующей фразе. */
-        try {
-          this.ai.ws &&
-            this.ai.ws.readyState === 1 &&
-            this.ai.ws.send(JSON.stringify({ type: 'input_audio_buffer.clear' }));
-        } catch (_) {}
-        return;
-      }
-      log('[turn] meaningful speech → request AI response');
-      this.ai.requestResponse();
-    };
-
-    this.ai.onError = () => {};
+      this.ai.onError = () => {};
+    }
 
     if (!this.outboundWeb) {
       try {
@@ -737,7 +1196,17 @@ class VoiceAiCallSession {
       log('[rtp] WARN cannot read UNICASTRTP_LOCAL_*:', e.message);
     }
 
-    await this.ai.connect();
+    if (this.voiceProvider === 'vapi' && this.vapiSess) {
+      await this.vapiSess.connect();
+      log(
+        '[vapi] uplink:',
+        process.env.VAPI_HALF_DUPLEX === '0'
+          ? 'full-duplex (микрофон в Vapi всегда)'
+          : 'half-duplex (микрофон в Vapi, когда в линию не идёт TTS — по умолчанию)'
+      );
+    } else if (this.ai) {
+      await this.ai.connect();
+    }
 
     this.rtTimer = setInterval(() => this.flushRtpOutbound(), 20);
 
@@ -801,9 +1270,20 @@ class VoiceAiCallSession {
 
       if (this.recIn) this.recIn.write(Buffer.from(pcm8.buffer, pcm8.byteOffset, pcm8.byteLength));
 
-      const pcm24 = upsample8kTo24k(pcm8);
-      const pcmBuf = int16ToBufferLE(pcm24);
-      this.ai.appendPcm16Audio(pcmBuf);
+      if (this.voiceProvider === 'vapi' && this.vapiSess) {
+        /* По умолчанию half-duplex: пока TTS в линию — не шлём микрофон в Vapi (меньше эха/свиста).
+         * Полный дуплекс: VAPI_HALF_DUPLEX=0 */
+        const halfDuplex = process.env.VAPI_HALF_DUPLEX !== '0';
+        if (!halfDuplex || !this._vapiLineBusy) {
+          this.vapiSess.sendMuLaw(Buffer.from(rtp.payload));
+        }
+        return;
+      }
+      if (this.ai) {
+        const pcm24 = upsample8kTo24k(pcm8);
+        const pcmBuf = int16ToBufferLE(pcm24);
+        this.ai.appendPcm16Audio(pcmBuf);
+      }
     };
 
     const { sock, port } = await bindRtpSocketInRange(RTP_BIND_MIN, RTP_BIND_MAX, onMsg);
@@ -815,20 +1295,119 @@ class VoiceAiCallSession {
   flushRtpOutbound() {
     if (!this.remoteRtp || !this.rtpSocket) return;
 
-    /* Если очередь от OpenAI пустая — отправим тишину (μ-law 0xFF), чтобы:
-     *  1) Asterisk-овский UnicastRTP считал нас «живым» peer и сам начал слать нам RTP абонента;
-     *  2) у абонента не было «звуковой ямы» в моменты, когда AI ничего не говорит. */
+    /* ─── Vapi: очередь уже в μ-law 8 kHz ─── */
+    if (this.voiceProvider === 'vapi') {
+      const preBytes = this._vapiPlayoutPrebufferFrames * FRAME_SAMPLES;
+      if (!this._vapiPlayoutPrimed) {
+        if (preBytes === 0 || this.outMuLawQueue.length >= preBytes) {
+          this._vapiPlayoutPrimed = true;
+        } else {
+          const silence = Buffer.alloc(FRAME_SAMPLES, 0xff);
+          const pkt = buildRtpPacket(silence, this.rtpSeq, this.rtpTs, this.rtpSsrc);
+          this.rtpSeq = (this.rtpSeq + 1) & 0xffff;
+          this.rtpTs = (this.rtpTs + FRAME_SAMPLES) >>> 0;
+          try {
+            this.rtpSocket.send(pkt, this.remoteRtp.port, this.remoteRtp.address);
+          } catch (e) {
+            debug('rtp send error', e.message);
+          }
+          return;
+        }
+      }
+
+      if (this.outMuLawQueue.length >= FRAME_SAMPLES) {
+        this._silenceTicks = 0;
+        this._vapiPartialWaitTicks = 0;
+        this._vapiLineBusy = true;
+        this._vapiPlaybackSilenceTicks = 0;
+        const mu = this.outMuLawQueue.subarray(0, FRAME_SAMPLES);
+        this.outMuLawQueue = Buffer.from(this.outMuLawQueue.subarray(FRAME_SAMPLES));
+        this._vapiLastRtpMu = Buffer.from(mu);
+        const pkt = buildRtpPacket(mu, this.rtpSeq, this.rtpTs, this.rtpSsrc);
+        this.rtpSeq = (this.rtpSeq + 1) & 0xffff;
+        this.rtpTs = (this.rtpTs + FRAME_SAMPLES) >>> 0;
+        try {
+          this.rtpSocket.send(pkt, this.remoteRtp.port, this.remoteRtp.address);
+        } catch (e) {
+          debug('rtp send error', e.message);
+        }
+        return;
+      }
+      if (this.outMuLawQueue.length > 0) {
+        const maxWait = Math.max(0, Math.min(15, Number(process.env.VAPI_PARTIAL_FRAME_WAIT_TICKS || 4)));
+        this._vapiPartialWaitTicks = (this._vapiPartialWaitTicks || 0) + 1;
+        if (this._vapiPartialWaitTicks <= maxWait) {
+          this._vapiLineBusy = true;
+          this._vapiPlaybackSilenceTicks = 0;
+          const hold =
+            this._vapiLastRtpMu && this._vapiLastRtpMu.length === FRAME_SAMPLES
+              ? this._vapiLastRtpMu
+              : Buffer.alloc(FRAME_SAMPLES, 0xff);
+          const pkt = buildRtpPacket(hold, this.rtpSeq, this.rtpTs, this.rtpSsrc);
+          this.rtpSeq = (this.rtpSeq + 1) & 0xffff;
+          this.rtpTs = (this.rtpTs + FRAME_SAMPLES) >>> 0;
+          try {
+            this.rtpSocket.send(pkt, this.remoteRtp.port, this.remoteRtp.address);
+          } catch (e) {
+            debug('rtp send error', e.message);
+          }
+          return;
+        }
+        this._vapiPartialWaitTicks = 0;
+        /* Добиваем неполный хвост до 20 ms тишиной (μ-law 0xFF). */
+        const pad = Buffer.alloc(FRAME_SAMPLES - this.outMuLawQueue.length, 0xff);
+        const mu = Buffer.concat([this.outMuLawQueue, pad]);
+        this.outMuLawQueue = Buffer.alloc(0);
+        this._vapiLineBusy = true;
+        this._vapiPlaybackSilenceTicks = 0;
+        this._vapiLastRtpMu = Buffer.from(mu);
+        const pkt = buildRtpPacket(mu, this.rtpSeq, this.rtpTs, this.rtpSsrc);
+        this.rtpSeq = (this.rtpSeq + 1) & 0xffff;
+        this.rtpTs = (this.rtpTs + FRAME_SAMPLES) >>> 0;
+        try {
+          this.rtpSocket.send(pkt, this.remoteRtp.port, this.remoteRtp.address);
+        } catch (e) {
+          debug('rtp send error', e.message);
+        }
+        return;
+      }
+      /* Очередь пуста: тишина в RTP; после N тиков подряд (только пока lineBusy) снимаем блокировку микрофона в Vapi. */
+      const releaseTicks = Math.max(
+        3,
+        Math.min(50, Number(process.env.VAPI_LINE_BUSY_RELEASE_TICKS || 12))
+      );
+      if (this._vapiLineBusy) {
+        this._vapiPlaybackSilenceTicks = (this._vapiPlaybackSilenceTicks || 0) + 1;
+        if (this._vapiPlaybackSilenceTicks >= releaseTicks) {
+          this._vapiLineBusy = false;
+          this._vapiPlaybackSilenceTicks = 0;
+          this._vapiPlayoutPrimed = false;
+          try {
+            if (this.vapiSess) this.vapiSess.aiSpeaking = false;
+          } catch (_) {}
+          debug('[vapi] line idle → uplink to Vapi enabled (half-duplex)');
+        }
+      }
+      const silence = Buffer.alloc(FRAME_SAMPLES, 0xff);
+      const pkt = buildRtpPacket(silence, this.rtpSeq, this.rtpTs, this.rtpSsrc);
+      this.rtpSeq = (this.rtpSeq + 1) & 0xffff;
+      this.rtpTs = (this.rtpTs + FRAME_SAMPLES) >>> 0;
+      try {
+        this.rtpSocket.send(pkt, this.remoteRtp.port, this.remoteRtp.address);
+      } catch (e) {
+        debug('rtp send error', e.message);
+      }
+      return;
+    }
+
+    /* ─── OpenAI: PCM 24 kHz → μ-law ─── */
     const needBytes = FRAME_SAMPLES * 3 * 2;
     if (this.outPcm24Queue.length < needBytes) {
-      /* AI закончил «играть» в линию → возвращаемся в режим слушания.
-       * Небольшая задержка (3 тика тишины = 60 ms) даёт хвосту волны затухнуть в линии,
-       * чтобы первый кусок входного аудио не попал «внахлёст» с эхом. */
       if (this.ai && this.ai.aiSpeaking) {
         this._silenceTicks = (this._silenceTicks || 0) + 1;
         if (this._silenceTicks >= 3) {
           this.ai.aiSpeaking = false;
           this._silenceTicks = 0;
-          /* Чистим то, что прилетело за время речи AI (всё это — потенциальное эхо). */
           try {
             this.ai.ws &&
               this.ai.ws.readyState === 1 &&
@@ -848,7 +1427,6 @@ class VoiceAiCallSession {
       }
       return;
     }
-    /* Есть аудио от AI — он точно «говорит». */
     this._silenceTicks = 0;
     if (this.ai) this.ai.aiSpeaking = true;
 
@@ -875,6 +1453,7 @@ class VoiceAiCallSession {
     if (this.rtTimer) clearInterval(this.rtTimer);
     if (this._rtpReportTimer) clearInterval(this._rtpReportTimer);
     if (this.ai) this.ai.close();
+    if (this.vapiSess) this.vapiSess.close();
     if (this.rtpSocket) {
       try {
         this.rtpSocket.close();
@@ -1431,11 +2010,40 @@ async function handleOutboundCall(client, body, res) {
     ? requestedLang
     : (process.env.AI_TRANSCRIBE_LANG || 'ru').toLowerCase();
 
+  let voiceProvider = typeof body.voiceProvider === 'string' ? body.voiceProvider.trim().toLowerCase() : '';
+  if (voiceProvider !== 'vapi') voiceProvider = 'openai';
+  let vapiAssistantId = typeof body.vapiAssistantId === 'string' ? body.vapiAssistantId.trim() : '';
+
+  if (voiceProvider === 'vapi') {
+    if (!process.env.VAPI_PRIVATE_KEY) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'Для Vapi задайте VAPI_PRIVATE_KEY в .env (Private API key).' }));
+      return;
+    }
+    const aid = vapiAssistantId || process.env.VAPI_ASSISTANT_ID || '';
+    if (!aid) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          error:
+            'Для Vapi укажите ID ассистента: поле на форме или VAPI_ASSISTANT_ID в .env.'
+        })
+      );
+      return;
+    }
+  } else if (!process.env.OPENAI_API_KEY) {
+    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: 'Для режима OpenAI задайте OPENAI_API_KEY в .env.' }));
+    return;
+  }
+
   const token = crypto.randomUUID();
   pendingOutbound.set(token, {
     instructions: prompt || null,
     greeting: greeting || null,
     language: callLanguage,
+    voiceProvider,
+    vapiAssistantId: voiceProvider === 'vapi' ? vapiAssistantId || process.env.VAPI_ASSISTANT_ID || null : null,
     expires: Date.now() + 30 * 60 * 1000
   });
 
@@ -1472,6 +2080,7 @@ async function handleOutboundCall(client, body, res) {
     const ch = await promisify(client.channels.originate.bind(client.channels))(originateOpts);
     log(
       '[api/call] originate ok',
+      'voice=' + voiceProvider,
       endpointUri,
       '→',
       originateOpts.context + ',' + originateOpts.extension,
@@ -1533,6 +2142,8 @@ async function main() {
       let instructionsOverride;
       let greetingOverride;
       let languageOverride;
+      let voiceProviderOverride = 'openai';
+      let vapiAssistantIdOverride;
       let outboundWeb = false;
       const tok = typeof args[0] === 'string' ? args[0].trim() : '';
       if (tok && pendingOutbound.has(tok)) {
@@ -1547,6 +2158,8 @@ async function main() {
           instructionsOverride = row.instructions || defaultPrompt;
           greetingOverride = row.greeting || null;
           languageOverride = row.language || null;
+          voiceProviderOverride = row.voiceProvider === 'vapi' ? 'vapi' : 'openai';
+          vapiAssistantIdOverride = row.vapiAssistantId || null;
         } else {
           instructionsOverride = defaultPrompt;
         }
@@ -1572,6 +2185,8 @@ async function main() {
         instructions: instructionsOverride,
         greeting: greetingOverride,
         language: languageOverride,
+        voiceProvider: voiceProviderOverride,
+        vapiAssistantId: vapiAssistantIdOverride,
         outboundWeb
       });
 
