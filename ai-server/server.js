@@ -15,6 +15,7 @@ const { execFileSync } = require('child_process');
 
 const WebSocket = require('ws');
 const ariClient = require('ari-client');
+const { FfmpegPcmResampler, probeFfmpeg } = require('./lib/ffmpeg-resample');
 
 const STASIS_APP = 'voice-ai';
 
@@ -45,6 +46,24 @@ function log(...args) {
 
 function debug(...args) {
   if (LOG_DEBUG) console.log(new Date().toISOString(), '[debug]', ...args);
+}
+
+/** auto | ffmpeg | js — pcm качество: ffmpeg+soxr или линейный JS fallback */
+const AUDIO_RESAMPLE_ENGINE = (process.env.AUDIO_RESAMPLE_ENGINE || 'auto').toLowerCase();
+function computeUseFfmpegResample() {
+  if (AUDIO_RESAMPLE_ENGINE === 'js') return false;
+  if (AUDIO_RESAMPLE_ENGINE === 'ffmpeg') return probeFfmpeg();
+  return probeFfmpeg();
+}
+const USE_FFMPEG_RESAMPLE = computeUseFfmpegResample();
+log(
+  '[audio] AUDIO_RESAMPLE_ENGINE=' +
+    AUDIO_RESAMPLE_ENGINE +
+    ' → ' +
+    (USE_FFMPEG_RESAMPLE ? 'ffmpeg (soxr)' : 'js linear/average')
+);
+if (AUDIO_RESAMPLE_ENGINE === 'ffmpeg' && !USE_FFMPEG_RESAMPLE) {
+  log('[audio] WARN ffmpeg binary missing — set FFMPEG_PATH or install ffmpeg');
 }
 
 /* ---------------------------- G.711 μ-law ---------------------------- */
@@ -143,6 +162,101 @@ function bufferLeToInt16(buf) {
   const out = new Int16Array(n);
   for (let i = 0; i < n; i++) out[i] = buf.readInt16LE(i * 2);
   return out;
+}
+
+/* ----------------------- Telephony DSP (uplink to AI) --------------- *
+ * TELE_DSP=1: HPF ~80 Hz + медленный AGC на кадре 8 kHz (RNNoise — отдельно). */
+
+function createTelephonyDspState() {
+  const enabled = process.env.TELE_DSP === '1';
+  const fc = Number(process.env.TELE_HPF_HZ || 80);
+  const sr = SAMPLE_RATE_TELE;
+  const dt = 1 / sr;
+  const rc = 1 / (2 * Math.PI * Math.max(20, Math.min(fc, 4000)));
+  const alpha = rc / (rc + dt);
+  return {
+    enabled,
+    alpha,
+    x1: 0,
+    y1: 0,
+    agcGain: 1,
+    env: 0,
+    targetRms: Number(process.env.TELE_AGC_TARGET_RMS || 3500)
+  };
+}
+
+/** @param {ReturnType<typeof createTelephonyDspState>} state */
+function telephonyDspProcessFrame(state, pcm /* Int16Array */) {
+  if (!state.enabled || pcm.length === 0) return pcm;
+  const a = state.alpha;
+  let x1 = state.x1;
+  let y1 = state.y1;
+  for (let i = 0; i < pcm.length; i++) {
+    const x = pcm[i];
+    const y = Math.round(a * (y1 + x - x1));
+    x1 = x;
+    y1 = y;
+    pcm[i] = y;
+  }
+  state.x1 = x1;
+  state.y1 = y1;
+  let sumSq = 0;
+  for (let i = 0; i < pcm.length; i++) sumSq += pcm[i] * pcm[i];
+  const rms = Math.sqrt(sumSq / pcm.length);
+  state.env = state.env * 0.97 + rms * 0.03;
+  let g = state.targetRms / (state.env + 200);
+  if (g < 0.35) g = 0.35;
+  if (g > 3.5) g = 3.5;
+  state.agcGain = state.agcGain * 0.85 + g * 0.15;
+  for (let i = 0; i < pcm.length; i++) {
+    let s = Math.round(pcm[i] * state.agcGain);
+    if (s > 32767) s = 32767;
+    if (s < -32768) s = -32768;
+    pcm[i] = s;
+  }
+  return pcm;
+}
+
+/** Сборка кадров G.711 160 B из произвольных WS-чанков (ограничение роста буфера). */
+class MuLawIngressAssembler {
+  constructor(maxFrames) {
+    this.buf = Buffer.alloc(0);
+    this.maxBytes = Math.max(FRAME_SAMPLES, maxFrames * FRAME_SAMPLES);
+  }
+
+  /**
+   * @param {Buffer} chunk
+   * @param {(frame: Buffer) => void} onFrame полный кадр 160 байт
+   */
+  push(chunk, onFrame) {
+    if (!chunk.length) return;
+    this.buf = this.buf.length === 0 ? Buffer.from(chunk) : Buffer.concat([this.buf, chunk]);
+    if (this.buf.length > this.maxBytes) {
+      const over = this.buf.length - this.maxBytes;
+      const align = over % FRAME_SAMPLES;
+      const cut = over - align;
+      this.buf = Buffer.from(this.buf.subarray(cut));
+      debug('[vapi] mulaw ingress dropped', cut, 'bytes (cap', this.maxBytes, ')');
+    }
+    while (this.buf.length >= FRAME_SAMPLES) {
+      const frame = Buffer.from(this.buf.subarray(0, FRAME_SAMPLES));
+      this.buf = Buffer.from(this.buf.subarray(FRAME_SAMPLES));
+      onFrame(frame);
+    }
+  }
+
+  /** Хвост при закрытии: дополнить до 160 B тишиной μ-law. */
+  flushTail(onFrame) {
+    if (this.buf.length <= 0) return;
+    const pad = Buffer.alloc(FRAME_SAMPLES - this.buf.length, 0xff);
+    const tail = Buffer.concat([this.buf, pad]);
+    this.buf = Buffer.alloc(0);
+    onFrame(tail);
+  }
+
+  reset() {
+    this.buf = Buffer.alloc(0);
+  }
 }
 
 /* ------------------------------ RTP ------------------------------- */
@@ -733,7 +847,7 @@ async function buildVapiWebsocketCreatePayload(
 }
 
 class VapiWsVoiceSession {
-  constructor({ privateKey, createCallPayload }) {
+  constructor({ privateKey, createCallPayload, processUplinkPcm8 }) {
     this.privateKey = privateKey;
     /** Полное тело POST /call (assistant | assistantId, transport, опц. assistantOverrides). */
     this.createCallPayload =
@@ -749,8 +863,29 @@ class VapiWsVoiceSession {
     this.allowBargeIn = false;
     /** @type {null | ((buf: Buffer) => void)} */
     this.onOutboundMuLaw = null;
-    /** Сырой μ-law с WebSocket (Vapi шлёт чанки произвольной длины) — добиваем до 160 B перед RTP. */
-    this._mulawIngressBuf = Buffer.alloc(0);
+    /** @type {null | ((pcm: Int16Array) => void)} PCM 8 kHz до кодирования на WS */
+    this.processUplinkPcm8 = typeof processUplinkPcm8 === 'function' ? processUplinkPcm8 : null;
+    /** Сборка μ-law кадров 160 B из WS (ring-like cap). */
+    this._mulawAsm = new MuLawIngressAssembler(Number(process.env.VAPI_INGRESS_MAX_FRAMES || 100));
+    this._ffUp8to16 = null;
+    this._ffDown16to8 = null;
+    this._pcmUpAccum = Buffer.alloc(0);
+    this._pcmDownAccum = Buffer.alloc(0);
+  }
+
+  _destroyWireResamplers() {
+    if (this._ffUp8to16) {
+      try {
+        this._ffUp8to16.destroy();
+      } catch (_) {}
+      this._ffUp8to16 = null;
+    }
+    if (this._ffDown16to8) {
+      try {
+        this._ffDown16to8.destroy();
+      } catch (_) {}
+      this._ffDown16to8 = null;
+    }
   }
 
   /**
@@ -759,13 +894,10 @@ class VapiWsVoiceSession {
    * См. WebSocket transport / raw container в документации Vapi.
    */
   _feedInboundMuLawRaw(chunk) {
-    this._mulawIngressBuf = Buffer.concat([this._mulawIngressBuf, chunk]);
-    while (this._mulawIngressBuf.length >= FRAME_SAMPLES) {
-      const frame = this._mulawIngressBuf.subarray(0, FRAME_SAMPLES);
-      this._mulawIngressBuf = Buffer.from(this._mulawIngressBuf.subarray(FRAME_SAMPLES));
+    this._mulawAsm.push(chunk, (frame) => {
       if (!vapiMuLawChunkMostlySilence(frame)) this.aiSpeaking = true;
       if (this.onOutboundMuLaw) this.onOutboundMuLaw(Buffer.from(frame));
-    }
+    });
   }
 
   /** Бинарь от Vapi: PCM16@16k → μ-law@8k кадрами по 160 байт (20 ms) для RTP. */
@@ -775,12 +907,16 @@ class VapiWsVoiceSession {
     while (this._pcmRxBuf.length >= frameBytes) {
       const frame = this._pcmRxBuf.subarray(0, frameBytes);
       this._pcmRxBuf = Buffer.from(this._pcmRxBuf.subarray(frameBytes));
-      const pcm16k = bufferLeToInt16(frame);
-      const pcm8k = downsample16kTo8k(pcm16k);
-      const mu = muLawFromPcm16Chunk(pcm8k);
-      if (this.onOutboundMuLaw) {
-        if (!vapiMuLawChunkMostlySilence(mu)) this.aiSpeaking = true;
-        this.onOutboundMuLaw(mu);
+      if (this._ffDown16to8) {
+        this._ffDown16to8.write(Buffer.from(frame));
+      } else {
+        const pcm16k = bufferLeToInt16(frame);
+        const pcm8k = downsample16kTo8k(pcm16k);
+        const mu = muLawFromPcm16Chunk(pcm8k);
+        if (this.onOutboundMuLaw) {
+          if (!vapiMuLawChunkMostlySilence(mu)) this.aiSpeaking = true;
+          this.onOutboundMuLaw(mu);
+        }
       }
     }
   }
@@ -812,7 +948,36 @@ class VapiWsVoiceSession {
     else if (fmt === 'pcm_s16le' && sr === 8000) this.wireMode = 'pcm8k';
     else this.wireMode = 'mulaw';
     this._pcmRxBuf = Buffer.alloc(0);
-    this._mulawIngressBuf = Buffer.alloc(0);
+    this._destroyWireResamplers();
+    this._mulawAsm.reset();
+    this._pcmUpAccum = Buffer.alloc(0);
+    this._pcmDownAccum = Buffer.alloc(0);
+    if (this.wireMode === 'pcm16k' && USE_FFMPEG_RESAMPLE) {
+      this._ffUp8to16 = new FfmpegPcmResampler(8000, 16000, (d) => {
+        this._pcmUpAccum = Buffer.concat([this._pcmUpAccum, d]);
+        while (this._pcmUpAccum.length >= 640 && this.ws && this.ws.readyState === WebSocket.OPEN) {
+          const chunk = this._pcmUpAccum.subarray(0, 640);
+          this._pcmUpAccum = Buffer.from(this._pcmUpAccum.subarray(640));
+          try {
+            this.ws.send(chunk);
+          } catch (_) {}
+        }
+      });
+      this._ffDown16to8 = new FfmpegPcmResampler(16000, 8000, (d) => {
+        this._pcmDownAccum = Buffer.concat([this._pcmDownAccum, d]);
+        while (this._pcmDownAccum.length >= 320) {
+          const chunk = this._pcmDownAccum.subarray(0, 320);
+          this._pcmDownAccum = Buffer.from(this._pcmDownAccum.subarray(320));
+          const pcm8k = bufferLeToInt16(chunk);
+          const mu = muLawFromPcm16Chunk(pcm8k);
+          if (this.onOutboundMuLaw) {
+            if (!vapiMuLawChunkMostlySilence(mu)) this.aiSpeaking = true;
+            this.onOutboundMuLaw(mu);
+          }
+        }
+      });
+      log('[vapi] pcm16 wire: ffmpeg soxr (8 kHz ↔ 16 kHz)');
+    }
     log('[vapi] wire mode:', this.wireMode);
     const res = await fetch(`${VAPI_API_BASE}/call`, {
       method: 'POST',
@@ -887,15 +1052,19 @@ class VapiWsVoiceSession {
   sendMuLaw(muBuf) {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     try {
+      const pcm8 = new Int16Array(pcm16ChunkFromMuLaw(muBuf));
+      if (this.processUplinkPcm8) this.processUplinkPcm8(pcm8);
       if (this.wireMode === 'pcm16k') {
-        const pcm8 = pcm16ChunkFromMuLaw(muBuf);
+        if (this._ffUp8to16) {
+          this._ffUp8to16.write(int16ToBufferLE(pcm8));
+          return;
+        }
         const pcm16 = upsample8kTo16k(pcm8);
         this.ws.send(int16ToBufferLE(pcm16));
       } else if (this.wireMode === 'pcm8k') {
-        const pcm8 = pcm16ChunkFromMuLaw(muBuf);
         this.ws.send(int16ToBufferLE(pcm8));
       } else {
-        this.ws.send(muBuf);
+        this.ws.send(muLawFromPcm16Chunk(pcm8));
       }
     } catch (e) {
       debug('[vapi] send', e.message);
@@ -903,17 +1072,16 @@ class VapiWsVoiceSession {
   }
 
   close() {
+    this._destroyWireResamplers();
     try {
-      if (this._mulawIngressBuf && this._mulawIngressBuf.length > 0 && this.onOutboundMuLaw) {
-        const pad = Buffer.alloc(FRAME_SAMPLES - this._mulawIngressBuf.length, 0xff);
-        const tail = Buffer.concat([this._mulawIngressBuf, pad]);
-        this._mulawIngressBuf = Buffer.alloc(0);
-        if (!vapiMuLawChunkMostlySilence(tail)) this.aiSpeaking = true;
-        this.onOutboundMuLaw(tail);
-      } else {
-        this._mulawIngressBuf = Buffer.alloc(0);
+      if (this.onOutboundMuLaw) {
+        this._mulawAsm.flushTail((tail) => {
+          if (!vapiMuLawChunkMostlySilence(tail)) this.aiSpeaking = true;
+          this.onOutboundMuLaw(tail);
+        });
       }
     } catch (_) {}
+    this._mulawAsm.reset();
     try {
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
         this.ws.send(JSON.stringify({ type: 'end-call' }));
@@ -927,6 +1095,8 @@ class VapiWsVoiceSession {
     } catch (_) {}
     this.aiSpeaking = false;
     this._pcmRxBuf = Buffer.alloc(0);
+    this._pcmUpAccum = Buffer.alloc(0);
+    this._pcmDownAccum = Buffer.alloc(0);
   }
 }
 
@@ -1020,11 +1190,39 @@ class VoiceAiCallSession {
     this._minSpeechMs = Number(process.env.MIN_SPEECH_MS || 350);
     this._speechSegStartedAt = 0;
 
-    /** Vapi → RTP: накопить несколько 20 ms кадров перед выводом (джиттер WS). 0 = выкл. */
-    this._vapiPlayoutPrebufferFrames = Math.max(
-      0,
-      Math.min(8, Number(process.env.VAPI_PLAYOUT_PREBUFFER_FRAMES || 2))
+    this._telephonyDsp = createTelephonyDspState();
+
+    /** Адаптивный jitter buffer: границы в кадрах по 20 ms (60–120 ms типично 3–6). */
+    this._vapiJitterMinFrames = Math.max(0, Math.min(15, Number(process.env.VAPI_JITTER_MIN_FRAMES || 3)));
+    this._vapiJitterMaxFrames = Math.max(
+      this._vapiJitterMinFrames,
+      Math.min(15, Number(process.env.VAPI_JITTER_MAX_FRAMES || 6))
     );
+    const envPreBuf = process.env.VAPI_PLAYOUT_PREBUFFER_FRAMES;
+    const envPreNum = envPreBuf !== undefined ? Number(envPreBuf) : NaN;
+    this._vapiPlayoutPrebufferFrames = Number.isFinite(envPreNum)
+      ? Math.max(this._vapiJitterMinFrames, Math.min(this._vapiJitterMaxFrames, envPreNum))
+      : Math.round((this._vapiJitterMinFrames + this._vapiJitterMaxFrames) / 2);
+    this._vapiLastArrivalMs = 0;
+    this._vapiJitterEwma = 0;
+    this._vapiJitterSamples = 0;
+    /** Верхний предел очереди TTS → RTP (мс); старые кадры выкидываются. */
+    this._vapiMaxPlayoutQueueMs = Number(process.env.VAPI_MAX_PLAYOUT_QUEUE_MS || 200);
+
+    this._rtpLastSeq = null;
+    this._rtpLossWindow = 0;
+    this._rtpJitterEwma = 0;
+    this._rtpLastArrMs = 0;
+
+    this._vapiBargeSpeechFrames = 0;
+    this._vapiBargeRms = Number(process.env.VAPI_BARGE_RMS || 550);
+
+    this.rtTimerActive = false;
+    this._rtpNextDeadline = 0;
+    /** OpenAI: ffmpeg 8 kHz → 24 kHz uplink */
+    this._ff8to24 = null;
+    this._openaiUpAccum = Buffer.alloc(0);
+
     this._vapiPlayoutPrimed = false;
     /** Неполный хвост μ-law: сколько тиков ждём ещё байт вместо дополнения тишиной. */
     this._vapiPartialWaitTicks = 0;
@@ -1034,6 +1232,60 @@ class VoiceAiCallSession {
     this._vapiLineBusy = false;
     /** Подряд тиков flush только с «пустой» линией (μ-law тишина), без данных из очереди Vapi. */
     this._vapiPlaybackSilenceTicks = 0;
+  }
+
+  _noteVapiDownlinkArrival() {
+    const now = Date.now();
+    if (this._vapiLastArrivalMs > 0) {
+      const dt = now - this._vapiLastArrivalMs;
+      const j = Math.abs(dt - 20);
+      this._vapiJitterEwma = this._vapiJitterEwma * 0.92 + j * 0.08;
+      this._vapiJitterSamples++;
+      if (this._vapiJitterSamples % 25 === 0) {
+        const span = Math.max(1, this._vapiJitterMaxFrames - this._vapiJitterMinFrames);
+        const step = Math.min(1, this._vapiJitterEwma / 18);
+        const target = Math.round(this._vapiJitterMinFrames + span * step);
+        this._vapiPlayoutPrebufferFrames = Math.max(
+          this._vapiJitterMinFrames,
+          Math.min(this._vapiJitterMaxFrames, target)
+        );
+      }
+    }
+    this._vapiLastArrivalMs = now;
+  }
+
+  _vapiBargeInFlush() {
+    log('[vapi] barge-in: drop playout queue + reset line busy');
+    this.outMuLawQueue = Buffer.alloc(0);
+    this._vapiPlayoutPrimed = false;
+    this._vapiPartialWaitTicks = 0;
+    this._vapiLineBusy = false;
+    this._vapiPlaybackSilenceTicks = 0;
+    if (this.vapiSess) this.vapiSess.aiSpeaking = false;
+  }
+
+  _beginRtpSchedule() {
+    if (this.rtTimerActive) return;
+    this.rtTimerActive = true;
+    this._rtpNextDeadline = performance.now() + 20;
+    const tick = () => {
+      if (!this.rtTimerActive) return;
+      try {
+        this.flushRtpOutbound();
+      } catch (e) {
+        debug('flushRtpOutbound', e.message);
+      }
+      const now = performance.now();
+      this._rtpNextDeadline += 20;
+      let delay = this._rtpNextDeadline - now;
+      if (delay < 1) delay = 1;
+      if (delay > 35) {
+        this._rtpNextDeadline = now + 20;
+        delay = 20;
+      }
+      this.rtTimer = setTimeout(tick, delay);
+    };
+    this.rtTimer = setTimeout(tick, 20);
   }
 
   async start() {
@@ -1068,7 +1320,10 @@ class VoiceAiCallSession {
       this.ai = null;
       this.vapiSess = new VapiWsVoiceSession({
         privateKey: pk,
-        createCallPayload
+        createCallPayload,
+        processUplinkPcm8: this._telephonyDsp.enabled
+          ? (pcm) => telephonyDspProcessFrame(this._telephonyDsp, pcm)
+          : null
       });
       this._vapiPlayoutPrimed = false;
       this._vapiPartialWaitTicks = 0;
@@ -1076,7 +1331,18 @@ class VoiceAiCallSession {
       this._vapiLineBusy = false;
       this._vapiPlaybackSilenceTicks = 0;
       this.vapiSess.onOutboundMuLaw = (muBuf) => {
+        this._noteVapiDownlinkArrival();
+        const maxBytes = Math.max(
+          FRAME_SAMPLES,
+          Math.floor(Math.max(20, this._vapiMaxPlayoutQueueMs) / 20) * FRAME_SAMPLES
+        );
         this.outMuLawQueue = Buffer.concat([this.outMuLawQueue, muBuf]);
+        if (this.outMuLawQueue.length > maxBytes) {
+          const over = this.outMuLawQueue.length - maxBytes;
+          const dropFrames = Math.ceil(over / FRAME_SAMPLES);
+          log('[vapi] playout queue trimmed', dropFrames, 'frames (cap', this._vapiMaxPlayoutQueueMs, 'ms)');
+          this.outMuLawQueue = Buffer.from(this.outMuLawQueue.subarray(dropFrames * FRAME_SAMPLES));
+        }
         if (this.recOut) {
           const pcm8 = pcm16ChunkFromMuLaw(muBuf);
           const pcm24 = upsample8kTo24k(pcm8);
@@ -1146,6 +1412,22 @@ class VoiceAiCallSession {
       };
 
       this.ai.onError = () => {};
+
+      if (USE_FFMPEG_RESAMPLE) {
+        this._openaiUpAccum = Buffer.alloc(0);
+        this._ff8to24 = new FfmpegPcmResampler(8000, 24000, (d) => {
+          this._openaiUpAccum = Buffer.concat([this._openaiUpAccum, d]);
+          while (this._openaiUpAccum.length >= OPENAI_FRAME_BYTES_RT && this.ai) {
+            const c = this._openaiUpAccum.subarray(0, OPENAI_FRAME_BYTES_RT);
+            this._openaiUpAccum = Buffer.from(this._openaiUpAccum.subarray(OPENAI_FRAME_BYTES_RT));
+            this.ai.appendPcm16Audio(Buffer.from(c));
+          }
+        });
+        log('[openai] uplink resample: ffmpeg 8→24 kHz (soxr)');
+      } else {
+        this._ff8to24 = null;
+        this._openaiUpAccum = Buffer.alloc(0);
+      }
     }
 
     if (!this.outboundWeb) {
@@ -1199,16 +1481,17 @@ class VoiceAiCallSession {
     if (this.voiceProvider === 'vapi' && this.vapiSess) {
       await this.vapiSess.connect();
       log(
-        '[vapi] uplink:',
-        process.env.VAPI_HALF_DUPLEX === '0'
-          ? 'full-duplex (микрофон в Vapi всегда)'
-          : 'half-duplex (микрофон в Vapi, когда в линию не идёт TTS — по умолчанию)'
+        '[vapi] uplink: ' +
+          (process.env.VAPI_HALF_DUPLEX === '0'
+            ? 'full-duplex (микрофон в Vapi всегда)'
+            : 'half-duplex (микрофон в Vapi, когда в линию не идёт TTS — по умолчанию)') +
+          (process.env.VAPI_BARGE_IN === '1' ? ' | barge-in=1 (сброс очереди TTS по RMS)' : '')
       );
     } else if (this.ai) {
       await this.ai.connect();
     }
 
-    this.rtTimer = setInterval(() => this.flushRtpOutbound(), 20);
+    this._beginRtpSchedule();
 
     log('[session] call bridge active', this.channel.id, '+', this.extChannel.id);
   }
@@ -1221,18 +1504,42 @@ class VoiceAiCallSession {
     /* Раз в 2 секунды печатаем статистику входящего RTP, чтобы видеть: идут ли пакеты,
      * и каков средний уровень громкости (полезно для понимания, почему OpenAI-VAD молчит). */
     const reportTimer = setInterval(() => {
-      if (pktCount === 0) return;
       const dt = (Date.now() - lastReportT) / 1000;
-      const rms = Math.round(Math.sqrt(energySum / Math.max(1, bytesIn / 2)));
-      log(
-        '[rtp/in] pkt=' + pktCount +
-          ' bytes=' + bytesIn +
-          ' rate=' + Math.round(pktCount / Math.max(1, dt)) + 'pps' +
-          ' avgRMS=' + rms
-      );
-      pktCount = 0;
-      bytesIn = 0;
-      energySum = 0;
+      if (pktCount > 0) {
+        const rms = Math.round(Math.sqrt(energySum / Math.max(1, bytesIn / 2)));
+        log(
+          '[rtp/in] pkt=' +
+            pktCount +
+            ' bytes=' +
+            bytesIn +
+            ' rate=' +
+            Math.round(pktCount / Math.max(1, dt)) +
+            'pps' +
+            ' avgRMS=' +
+            rms +
+            ' lost(seq)=' +
+            this._rtpLossWindow +
+            ' jitterEwma~=' +
+            Math.round(this._rtpJitterEwma) +
+            'ms'
+        );
+        pktCount = 0;
+        bytesIn = 0;
+        energySum = 0;
+        this._rtpLossWindow = 0;
+      }
+      if (this.voiceProvider === 'vapi') {
+        log(
+          '[vapi/q] playoutBytes=' +
+            this.outMuLawQueue.length +
+            ' prebufFrames=' +
+            this._vapiPlayoutPrebufferFrames +
+            ' downlinkJitterEwma=' +
+            Math.round(this._vapiJitterEwma) +
+            'ms lineBusy=' +
+            (this._vapiLineBusy ? '1' : '0')
+        );
+      }
       lastReportT = Date.now();
     }, 2000);
     this._rtpReportTimer = reportTimer;
@@ -1244,6 +1551,22 @@ class VoiceAiCallSession {
       }
       const rtp = parseRtp(msg);
       if (!rtp || rtp.pt !== RTP_PT_PCMU) return;
+      const arrNow = Date.now();
+      if (this._rtpLastSeq != null) {
+        const expected = (this._rtpLastSeq + 1) & 0xffff;
+        if (rtp.seq !== expected) {
+          const gap = (rtp.seq - expected + 0x10000) & 0xffff;
+          if (gap > 0 && gap < 0x8000) this._rtpLossWindow += gap;
+        }
+      }
+      this._rtpLastSeq = rtp.seq;
+      if (this._rtpLastArrMs > 0) {
+        const dti = arrNow - this._rtpLastArrMs;
+        const ej = Math.abs(dti - 20);
+        this._rtpJitterEwma = this._rtpJitterEwma * 0.97 + ej * 0.03;
+      }
+      this._rtpLastArrMs = arrNow;
+
       if (this.peerSsrc == null) this.peerSsrc = rtp.ssrc;
       pktCount++;
       bytesIn += rtp.payload.length;
@@ -1255,6 +1578,24 @@ class VoiceAiCallSession {
       /* RMS PCM16 для оценки уровня (0..32767) — нужен и для логов, и для решения,
        * считать ли только что прозвучавший speech-сегмент реальной речью. */
       const view = new Int16Array(pcm8.buffer, pcm8.byteOffset, pcm8.length);
+
+      if (this.voiceProvider === 'vapi' && process.env.VAPI_BARGE_IN === '1' && this._vapiLineBusy) {
+        let sumBr = 0;
+        for (let i = 0; i < view.length; i++) sumBr += view[i] * view[i];
+        const rmsBr = view.length ? Math.sqrt(sumBr / view.length) : 0;
+        if (rmsBr >= this._vapiBargeRms) {
+          this._vapiBargeSpeechFrames++;
+          if (this._vapiBargeSpeechFrames >= 2) {
+            this._vapiBargeInFlush();
+            this._vapiBargeSpeechFrames = 0;
+          }
+        } else {
+          this._vapiBargeSpeechFrames = 0;
+        }
+      } else if (this.voiceProvider === 'vapi') {
+        this._vapiBargeSpeechFrames = 0;
+      }
+
       let segSum = 0;
       for (let i = 0; i < view.length; i++) {
         const sq = view[i] * view[i];
@@ -1280,9 +1621,13 @@ class VoiceAiCallSession {
         return;
       }
       if (this.ai) {
-        const pcm24 = upsample8kTo24k(pcm8);
-        const pcmBuf = int16ToBufferLE(pcm24);
-        this.ai.appendPcm16Audio(pcmBuf);
+        if (this._ff8to24) {
+          this._ff8to24.write(int16ToBufferLE(pcm8));
+        } else {
+          const pcm24 = upsample8kTo24k(pcm8);
+          const pcmBuf = int16ToBufferLE(pcm24);
+          this.ai.appendPcm16Audio(pcmBuf);
+        }
       }
     };
 
@@ -1450,7 +1795,19 @@ class VoiceAiCallSession {
 
   async destroy(reason) {
     log('[session] teardown', reason || '');
-    if (this.rtTimer) clearInterval(this.rtTimer);
+    this.rtTimerActive = false;
+    if (this.rtTimer) {
+      try {
+        clearTimeout(this.rtTimer);
+      } catch (_) {}
+      this.rtTimer = null;
+    }
+    if (this._ff8to24) {
+      try {
+        this._ff8to24.destroy();
+      } catch (_) {}
+      this._ff8to24 = null;
+    }
     if (this._rtpReportTimer) clearInterval(this._rtpReportTimer);
     if (this.ai) this.ai.close();
     if (this.vapiSess) this.vapiSess.close();
