@@ -1222,6 +1222,9 @@ class VoiceAiCallSession {
     /** OpenAI: ffmpeg 8 kHz → 24 kHz uplink */
     this._ff8to24 = null;
     this._openaiUpAccum = Buffer.alloc(0);
+    /** OpenAI: ffmpeg 24 kHz → 8 kHz downlink → RTP */
+    this._ff24to8 = null;
+    this._openaiPcm8acc = Buffer.alloc(0);
 
     this._vapiPlayoutPrimed = false;
     /** Неполный хвост μ-law: сколько тиков ждём ещё байт вместо дополнения тишиной. */
@@ -1262,6 +1265,15 @@ class VoiceAiCallSession {
     this._vapiLineBusy = false;
     this._vapiPlaybackSilenceTicks = 0;
     if (this.vapiSess) this.vapiSess.aiSpeaking = false;
+  }
+
+  _pumpOpenAiFfmpegDown() {
+    if (!this._ff24to8) return;
+    while (this.outPcm24Queue.length >= OPENAI_FRAME_BYTES_RT) {
+      const chunk = this.outPcm24Queue.subarray(0, OPENAI_FRAME_BYTES_RT);
+      this.outPcm24Queue = Buffer.from(this.outPcm24Queue.subarray(OPENAI_FRAME_BYTES_RT));
+      this._ff24to8.write(Buffer.from(chunk));
+    }
   }
 
   _beginRtpSchedule() {
@@ -1384,6 +1396,15 @@ class VoiceAiCallSession {
         this._speechSegStartedAt = Date.now();
         if (this.ai.allowBargeIn) {
           this.outPcm24Queue = Buffer.alloc(0);
+          this._openaiPcm8acc = Buffer.alloc(0);
+          if (this._ff24to8) {
+            try {
+              this._ff24to8.destroy();
+            } catch (_) {}
+            this._ff24to8 = new FfmpegPcmResampler(24000, 8000, (d) => {
+              this._openaiPcm8acc = Buffer.concat([this._openaiPcm8acc, d]);
+            });
+          }
           this.ai.cancelResponse();
           this.ai.aiSpeaking = false;
           log('[barge-in] caller started talking → cancel AI');
@@ -1423,10 +1444,16 @@ class VoiceAiCallSession {
             this.ai.appendPcm16Audio(Buffer.from(c));
           }
         });
-        log('[openai] uplink resample: ffmpeg 8→24 kHz (soxr)');
+        this._openaiPcm8acc = Buffer.alloc(0);
+        this._ff24to8 = new FfmpegPcmResampler(24000, 8000, (d) => {
+          this._openaiPcm8acc = Buffer.concat([this._openaiPcm8acc, d]);
+        });
+        log('[openai] resample: ffmpeg 8→24 uplink + 24→8 downlink (soxr)');
       } else {
         this._ff8to24 = null;
         this._openaiUpAccum = Buffer.alloc(0);
+        this._ff24to8 = null;
+        this._openaiPcm8acc = Buffer.alloc(0);
       }
     }
 
@@ -1747,6 +1774,70 @@ class VoiceAiCallSession {
 
     /* ─── OpenAI: PCM 24 kHz → μ-law ─── */
     const needBytes = FRAME_SAMPLES * 3 * 2;
+
+    if (this._ff24to8) {
+      this._pumpOpenAiFfmpegDown();
+
+      if (this._openaiPcm8acc.length >= 320) {
+        this._silenceTicks = 0;
+        if (this.ai) this.ai.aiSpeaking = true;
+        const pcm8 = bufferLeToInt16(this._openaiPcm8acc.subarray(0, 320));
+        this._openaiPcm8acc = Buffer.from(this._openaiPcm8acc.subarray(320));
+        const mu = muLawFromPcm16Chunk(pcm8);
+        const pkt = buildRtpPacket(mu, this.rtpSeq, this.rtpTs, this.rtpSsrc);
+        this.rtpSeq = (this.rtpSeq + 1) & 0xffff;
+        this.rtpTs = (this.rtpTs + FRAME_SAMPLES) >>> 0;
+        try {
+          this.rtpSocket.send(pkt, this.remoteRtp.port, this.remoteRtp.address);
+        } catch (e) {
+          debug('rtp send error', e.message);
+        }
+        return;
+      }
+
+      const starved =
+        this.outPcm24Queue.length < needBytes && this._openaiPcm8acc.length < 320;
+      if (starved) {
+        if (this.ai && this.ai.aiSpeaking) {
+          this._silenceTicks = (this._silenceTicks || 0) + 1;
+          if (this._silenceTicks >= 3) {
+            this.ai.aiSpeaking = false;
+            this._silenceTicks = 0;
+            try {
+              this.ai.ws &&
+                this.ai.ws.readyState === 1 &&
+                this.ai.ws.send(JSON.stringify({ type: 'input_audio_buffer.clear' }));
+            } catch (_) {}
+            debug('[ai] finished speaking → listening to caller');
+          }
+        }
+        const silence = Buffer.alloc(FRAME_SAMPLES, 0xff);
+        const pkt = buildRtpPacket(silence, this.rtpSeq, this.rtpTs, this.rtpSsrc);
+        this.rtpSeq = (this.rtpSeq + 1) & 0xffff;
+        this.rtpTs = (this.rtpTs + FRAME_SAMPLES) >>> 0;
+        try {
+          this.rtpSocket.send(pkt, this.remoteRtp.port, this.remoteRtp.address);
+        } catch (e) {
+          debug('rtp silence send err', e.message);
+        }
+        return;
+      }
+
+      /* Есть ещё PCM24 в очереди на вход ffmpeg, выход ещё не готов — сохраняем 20 ms RTP такта тишиной */
+      this._silenceTicks = 0;
+      if (this.ai) this.ai.aiSpeaking = true;
+      const silence = Buffer.alloc(FRAME_SAMPLES, 0xff);
+      const pkt = buildRtpPacket(silence, this.rtpSeq, this.rtpTs, this.rtpSsrc);
+      this.rtpSeq = (this.rtpSeq + 1) & 0xffff;
+      this.rtpTs = (this.rtpTs + FRAME_SAMPLES) >>> 0;
+      try {
+        this.rtpSocket.send(pkt, this.remoteRtp.port, this.remoteRtp.address);
+      } catch (e) {
+        debug('rtp silence send err', e.message);
+      }
+      return;
+    }
+
     if (this.outPcm24Queue.length < needBytes) {
       if (this.ai && this.ai.aiSpeaking) {
         this._silenceTicks = (this._silenceTicks || 0) + 1;
@@ -1807,6 +1898,12 @@ class VoiceAiCallSession {
         this._ff8to24.destroy();
       } catch (_) {}
       this._ff8to24 = null;
+    }
+    if (this._ff24to8) {
+      try {
+        this._ff24to8.destroy();
+      } catch (_) {}
+      this._ff24to8 = null;
     }
     if (this._rtpReportTimer) clearInterval(this._rtpReportTimer);
     if (this.ai) this.ai.close();
