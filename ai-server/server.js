@@ -16,6 +16,8 @@ const { execFileSync } = require('child_process');
 const WebSocket = require('ws');
 const ariClient = require('ari-client');
 const { FfmpegPcmResampler, probeFfmpeg } = require('./lib/ffmpeg-resample');
+const { rtpSeqGapLoss } = require('./lib/rtp-seq');
+const { createSimpleNoiseSuppressorState, simpleNoiseSuppressFrame } = require('./lib/simple-ns');
 
 const STASIS_APP = 'voice-ai';
 
@@ -164,11 +166,12 @@ function bufferLeToInt16(buf) {
   return out;
 }
 
-/* ----------------------- Telephony DSP (uplink to AI) --------------- *
- * TELE_DSP=1: HPF ~80 Hz + медленный AGC на кадре 8 kHz (RNNoise — отдельно). */
+/* ----------------------- Telephony DSP (uplink to AI) ---------------- *
+ * TELE_DSP=1: HPF ~80 Hz + медленный AGC; TELE_SIMPLE_NS=1: шумоподавление по noise floor (без RNNoise). */
 
 function createTelephonyDspState() {
   const enabled = process.env.TELE_DSP === '1';
+  const simpleNs = process.env.TELE_SIMPLE_NS === '1' ? createSimpleNoiseSuppressorState() : null;
   const fc = Number(process.env.TELE_HPF_HZ || 80);
   const sr = SAMPLE_RATE_TELE;
   const dt = 1 / sr;
@@ -176,6 +179,7 @@ function createTelephonyDspState() {
   const alpha = rc / (rc + dt);
   return {
     enabled,
+    simpleNs,
     alpha,
     x1: 0,
     y1: 0,
@@ -187,34 +191,51 @@ function createTelephonyDspState() {
 
 /** @param {ReturnType<typeof createTelephonyDspState>} state */
 function telephonyDspProcessFrame(state, pcm /* Int16Array */) {
-  if (!state.enabled || pcm.length === 0) return pcm;
-  const a = state.alpha;
-  let x1 = state.x1;
-  let y1 = state.y1;
-  for (let i = 0; i < pcm.length; i++) {
-    const x = pcm[i];
-    const y = Math.round(a * (y1 + x - x1));
-    x1 = x;
-    y1 = y;
-    pcm[i] = y;
+  if (pcm.length === 0) return pcm;
+  if (state.enabled) {
+    const a = state.alpha;
+    let x1 = state.x1;
+    let y1 = state.y1;
+    for (let i = 0; i < pcm.length; i++) {
+      const x = pcm[i];
+      const y = Math.round(a * (y1 + x - x1));
+      x1 = x;
+      y1 = y;
+      pcm[i] = y;
+    }
+    state.x1 = x1;
+    state.y1 = y1;
   }
-  state.x1 = x1;
-  state.y1 = y1;
-  let sumSq = 0;
-  for (let i = 0; i < pcm.length; i++) sumSq += pcm[i] * pcm[i];
-  const rms = Math.sqrt(sumSq / pcm.length);
-  state.env = state.env * 0.97 + rms * 0.03;
-  let g = state.targetRms / (state.env + 200);
-  if (g < 0.35) g = 0.35;
-  if (g > 3.5) g = 3.5;
-  state.agcGain = state.agcGain * 0.85 + g * 0.15;
-  for (let i = 0; i < pcm.length; i++) {
-    let s = Math.round(pcm[i] * state.agcGain);
-    if (s > 32767) s = 32767;
-    if (s < -32768) s = -32768;
-    pcm[i] = s;
+  if (state.simpleNs) simpleNoiseSuppressFrame(state.simpleNs, pcm);
+  if (state.enabled) {
+    let sumSq = 0;
+    for (let i = 0; i < pcm.length; i++) sumSq += pcm[i] * pcm[i];
+    const rms = Math.sqrt(sumSq / pcm.length);
+    state.env = state.env * 0.97 + rms * 0.03;
+    let g = state.targetRms / (state.env + 200);
+    if (g < 0.35) g = 0.35;
+    if (g > 3.5) g = 3.5;
+    state.agcGain = state.agcGain * 0.85 + g * 0.15;
+    for (let i = 0; i < pcm.length; i++) {
+      let s = Math.round(pcm[i] * state.agcGain);
+      if (s > 32767) s = 32767;
+      if (s < -32768) s = -32768;
+      pcm[i] = s;
+    }
   }
   return pcm;
+}
+
+/** Патч ассистента Vapi: перебивание по VAD на стороне пайплайна (документация stopSpeakingPlan). */
+function buildVapiStopSpeakingPlanPatch() {
+  if (process.env.VAPI_STOP_SPEAKING_PLAN === '0') return {};
+  return {
+    stopSpeakingPlan: {
+      numWords: Number(process.env.VAPI_STOP_NUM_WORDS ?? 0),
+      voiceSeconds: Number(process.env.VAPI_STOP_VOICE_SECONDS ?? 0.2),
+      backoffSeconds: Number(process.env.VAPI_STOP_BACKOFF_SECONDS ?? 1)
+    }
+  };
 }
 
 /** Сборка кадров G.711 160 B из произвольных WS-чанков (ограничение роста буфера). */
@@ -806,6 +827,7 @@ async function buildVapiWebsocketCreatePayload(
         }
 
         base.transcriber = buildVapiTranscriberForLanguage(langProfile.code);
+        Object.assign(base, buildVapiStopSpeakingPlanPatch());
 
         log(
           '[vapi] create-call: inline assistant (GET /assistant patched) lang=' +
@@ -834,6 +856,7 @@ async function buildVapiWebsocketCreatePayload(
       model: process.env.VAPI_LLM_MODEL || 'gpt-4o',
       messages: [{ role: 'system', content: finalInstructions }]
     },
+    ...buildVapiStopSpeakingPlanPatch(),
     ...(greetingInstr
       ? { firstMessage: greetingInstr, firstMessageMode: 'assistant-speaks-first' }
       : {})
@@ -847,7 +870,7 @@ async function buildVapiWebsocketCreatePayload(
 }
 
 class VapiWsVoiceSession {
-  constructor({ privateKey, createCallPayload, processUplinkPcm8 }) {
+  constructor({ privateKey, createCallPayload, processUplinkPcm8, sessionAllowsFfmpeg, onFfmpegFatal }) {
     this.privateKey = privateKey;
     /** Полное тело POST /call (assistant | assistantId, transport, опц. assistantOverrides). */
     this.createCallPayload =
@@ -865,6 +888,12 @@ class VapiWsVoiceSession {
     this.onOutboundMuLaw = null;
     /** @type {null | ((pcm: Int16Array) => void)} PCM 8 kHz до кодирования на WS */
     this.processUplinkPcm8 = typeof processUplinkPcm8 === 'function' ? processUplinkPcm8 : null;
+    /** @type {null | (() => boolean)} разрешён ли ffmpeg для этой сессии звонка */
+    this.sessionAllowsFfmpeg = typeof sessionAllowsFfmpeg === 'function' ? sessionAllowsFfmpeg : null;
+    /** @type {null | ((tag: string) => void)} */
+    this.onFfmpegFatal = typeof onFfmpegFatal === 'function' ? onFfmpegFatal : null;
+    /** POST mute-assistant / unmute-assistant (monitor.controlUrl из ответа /call). */
+    this.controlUrl = null;
     /** Сборка μ-law кадров 160 B из WS (ring-like cap). */
     this._mulawAsm = new MuLawIngressAssembler(Number(process.env.VAPI_INGRESS_MAX_FRAMES || 100));
     this._ffUp8to16 = null;
@@ -952,30 +981,44 @@ class VapiWsVoiceSession {
     this._mulawAsm.reset();
     this._pcmUpAccum = Buffer.alloc(0);
     this._pcmDownAccum = Buffer.alloc(0);
-    if (this.wireMode === 'pcm16k' && USE_FFMPEG_RESAMPLE) {
-      this._ffUp8to16 = new FfmpegPcmResampler(8000, 16000, (d) => {
-        this._pcmUpAccum = Buffer.concat([this._pcmUpAccum, d]);
-        while (this._pcmUpAccum.length >= 640 && this.ws && this.ws.readyState === WebSocket.OPEN) {
-          const chunk = this._pcmUpAccum.subarray(0, 640);
-          this._pcmUpAccum = Buffer.from(this._pcmUpAccum.subarray(640));
-          try {
-            this.ws.send(chunk);
-          } catch (_) {}
-        }
-      });
-      this._ffDown16to8 = new FfmpegPcmResampler(16000, 8000, (d) => {
-        this._pcmDownAccum = Buffer.concat([this._pcmDownAccum, d]);
-        while (this._pcmDownAccum.length >= 320) {
-          const chunk = this._pcmDownAccum.subarray(0, 320);
-          this._pcmDownAccum = Buffer.from(this._pcmDownAccum.subarray(320));
-          const pcm8k = bufferLeToInt16(chunk);
-          const mu = muLawFromPcm16Chunk(pcm8k);
-          if (this.onOutboundMuLaw) {
-            if (!vapiMuLawChunkMostlySilence(mu)) this.aiSpeaking = true;
-            this.onOutboundMuLaw(mu);
+    const allowFf =
+      USE_FFMPEG_RESAMPLE && (!this.sessionAllowsFfmpeg || this.sessionAllowsFfmpeg());
+    if (this.wireMode === 'pcm16k' && allowFf) {
+      const fatalUp = () => this.onFfmpegFatal && this.onFfmpegFatal('pcm-up');
+      const fatalDn = () => this.onFfmpegFatal && this.onFfmpegFatal('pcm-down');
+      this._ffUp8to16 = new FfmpegPcmResampler(
+        8000,
+        16000,
+        (d) => {
+          this._pcmUpAccum = Buffer.concat([this._pcmUpAccum, d]);
+          while (this._pcmUpAccum.length >= 640 && this.ws && this.ws.readyState === WebSocket.OPEN) {
+            const chunk = this._pcmUpAccum.subarray(0, 640);
+            this._pcmUpAccum = Buffer.from(this._pcmUpAccum.subarray(640));
+            try {
+              this.ws.send(chunk);
+            } catch (_) {}
           }
-        }
-      });
+        },
+        { onFatal: fatalUp }
+      );
+      this._ffDown16to8 = new FfmpegPcmResampler(
+        16000,
+        8000,
+        (d) => {
+          this._pcmDownAccum = Buffer.concat([this._pcmDownAccum, d]);
+          while (this._pcmDownAccum.length >= 320) {
+            const chunk = this._pcmDownAccum.subarray(0, 320);
+            this._pcmDownAccum = Buffer.from(this._pcmDownAccum.subarray(320));
+            const pcm8k = bufferLeToInt16(chunk);
+            const mu = muLawFromPcm16Chunk(pcm8k);
+            if (this.onOutboundMuLaw) {
+              if (!vapiMuLawChunkMostlySilence(mu)) this.aiSpeaking = true;
+              this.onOutboundMuLaw(mu);
+            }
+          }
+        },
+        { onFatal: fatalDn }
+      );
       log('[vapi] pcm16 wire: ffmpeg soxr (8 kHz ↔ 16 kHz)');
     }
     log('[vapi] wire mode:', this.wireMode);
@@ -1000,6 +1043,9 @@ class VapiWsVoiceSession {
       throw new Error('Vapi: в ответе API нет transport.websocketCallUrl');
     }
     this.callId = data.id || null;
+    this.controlUrl =
+      data.monitor && typeof data.monitor.controlUrl === 'string' ? data.monitor.controlUrl : null;
+    if (this.controlUrl) log('[vapi] monitor.controlUrl OK (опц. mute/unmute при перебивании)');
     log('[vapi] call', this.callId || '(no id)', 'websocket →', url.slice(0, 80) + (url.length > 80 ? '…' : ''));
 
     await new Promise((resolve, reject) => {
@@ -1045,6 +1091,18 @@ class VapiWsVoiceSession {
       this.ws.on('close', (code, reason) => {
         log('[vapi] websocket close', code, reason?.toString?.() || '');
       });
+    });
+  }
+
+  /** Live Call Control (mute-assistant / unmute-assistant). */
+  postLiveControl(payload) {
+    if (!this.controlUrl || typeof this.controlUrl !== 'string') return Promise.resolve();
+    return fetch(this.controlUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }).catch((e) => {
+      debug('[vapi] control POST failed', e.message);
     });
   }
 
@@ -1235,6 +1293,11 @@ class VoiceAiCallSession {
     this._vapiLineBusy = false;
     /** Подряд тиков flush только с «пустой» линией (μ-law тишина), без данных из очереди Vapi. */
     this._vapiPlaybackSilenceTicks = 0;
+
+    /** После ffmpeg onFatal — только JS resampling до конца звонка. */
+    this._sessionFfmpegDisabled = false;
+    /** Отправляли mute-assistant при barge-in → при idle снять unmute-assistant. */
+    this._vapiMutedAssistantViaControl = false;
   }
 
   _noteVapiDownlinkArrival() {
@@ -1265,6 +1328,27 @@ class VoiceAiCallSession {
     this._vapiLineBusy = false;
     this._vapiPlaybackSilenceTicks = 0;
     if (this.vapiSess) this.vapiSess.aiSpeaking = false;
+    if (this.vapiSess && this.vapiSess.controlUrl && process.env.VAPI_CONTROL_ON_BARGE !== '0') {
+      this._vapiMutedAssistantViaControl = true;
+      void this.vapiSess.postLiveControl({ type: 'control', control: 'mute-assistant' });
+    }
+  }
+
+  _handleFfmpegFatal(tag) {
+    if (this._sessionFfmpegDisabled) return;
+    this._sessionFfmpegDisabled = true;
+    log('[audio] ffmpeg failed (' + tag + ') → JS resampling for rest of call');
+    try {
+      if (this._ff8to24) this._ff8to24.destroy();
+    } catch (_) {}
+    this._ff8to24 = null;
+    this._openaiUpAccum = Buffer.alloc(0);
+    try {
+      if (this._ff24to8) this._ff24to8.destroy();
+    } catch (_) {}
+    this._ff24to8 = null;
+    this._openaiPcm8acc = Buffer.alloc(0);
+    if (this.vapiSess) this.vapiSess._destroyWireResamplers();
   }
 
   _pumpOpenAiFfmpegDown() {
@@ -1274,6 +1358,18 @@ class VoiceAiCallSession {
       this.outPcm24Queue = Buffer.from(this.outPcm24Queue.subarray(OPENAI_FRAME_BYTES_RT));
       this._ff24to8.write(Buffer.from(chunk));
     }
+  }
+
+  /** Дописать нулями до 20 ms @24k и скормить ffmpeg (хвост ответа модели). */
+  _flushOpenAiPcm24TailToFfmpeg() {
+    if (!this._ff24to8 || this._sessionFfmpegDisabled) return;
+    const needBytes = OPENAI_FRAME_BYTES_RT;
+    const len = this.outPcm24Queue.length;
+    if (len <= 0 || len >= needBytes) return;
+    const pad = Buffer.alloc(needBytes - len);
+    const chunk = Buffer.concat([this.outPcm24Queue, pad]);
+    this.outPcm24Queue = Buffer.alloc(0);
+    this._ff24to8.write(chunk);
   }
 
   _beginRtpSchedule() {
@@ -1333,9 +1429,12 @@ class VoiceAiCallSession {
       this.vapiSess = new VapiWsVoiceSession({
         privateKey: pk,
         createCallPayload,
-        processUplinkPcm8: this._telephonyDsp.enabled
-          ? (pcm) => telephonyDspProcessFrame(this._telephonyDsp, pcm)
-          : null
+        sessionAllowsFfmpeg: () => !this._sessionFfmpegDisabled,
+        onFfmpegFatal: (t) => this._handleFfmpegFatal('vapi-' + t),
+        processUplinkPcm8:
+          this._telephonyDsp.enabled || this._telephonyDsp.simpleNs
+            ? (pcm) => telephonyDspProcessFrame(this._telephonyDsp, pcm)
+            : null
       });
       this._vapiPlayoutPrimed = false;
       this._vapiPartialWaitTicks = 0;
@@ -1401,9 +1500,17 @@ class VoiceAiCallSession {
             try {
               this._ff24to8.destroy();
             } catch (_) {}
-            this._ff24to8 = new FfmpegPcmResampler(24000, 8000, (d) => {
-              this._openaiPcm8acc = Buffer.concat([this._openaiPcm8acc, d]);
-            });
+            this._ff24to8 = null;
+          }
+          if (USE_FFMPEG_RESAMPLE && !this._sessionFfmpegDisabled) {
+            this._ff24to8 = new FfmpegPcmResampler(
+              24000,
+              8000,
+              (d) => {
+                this._openaiPcm8acc = Buffer.concat([this._openaiPcm8acc, d]);
+              },
+              { onFatal: () => this._handleFfmpegFatal('openai-down') }
+            );
           }
           this.ai.cancelResponse();
           this.ai.aiSpeaking = false;
@@ -1434,20 +1541,30 @@ class VoiceAiCallSession {
 
       this.ai.onError = () => {};
 
-      if (USE_FFMPEG_RESAMPLE) {
+      if (USE_FFMPEG_RESAMPLE && !this._sessionFfmpegDisabled) {
         this._openaiUpAccum = Buffer.alloc(0);
-        this._ff8to24 = new FfmpegPcmResampler(8000, 24000, (d) => {
-          this._openaiUpAccum = Buffer.concat([this._openaiUpAccum, d]);
-          while (this._openaiUpAccum.length >= OPENAI_FRAME_BYTES_RT && this.ai) {
-            const c = this._openaiUpAccum.subarray(0, OPENAI_FRAME_BYTES_RT);
-            this._openaiUpAccum = Buffer.from(this._openaiUpAccum.subarray(OPENAI_FRAME_BYTES_RT));
-            this.ai.appendPcm16Audio(Buffer.from(c));
-          }
-        });
+        this._ff8to24 = new FfmpegPcmResampler(
+          8000,
+          24000,
+          (d) => {
+            this._openaiUpAccum = Buffer.concat([this._openaiUpAccum, d]);
+            while (this._openaiUpAccum.length >= OPENAI_FRAME_BYTES_RT && this.ai) {
+              const c = this._openaiUpAccum.subarray(0, OPENAI_FRAME_BYTES_RT);
+              this._openaiUpAccum = Buffer.from(this._openaiUpAccum.subarray(OPENAI_FRAME_BYTES_RT));
+              this.ai.appendPcm16Audio(Buffer.from(c));
+            }
+          },
+          { onFatal: () => this._handleFfmpegFatal('openai-up') }
+        );
         this._openaiPcm8acc = Buffer.alloc(0);
-        this._ff24to8 = new FfmpegPcmResampler(24000, 8000, (d) => {
-          this._openaiPcm8acc = Buffer.concat([this._openaiPcm8acc, d]);
-        });
+        this._ff24to8 = new FfmpegPcmResampler(
+          24000,
+          8000,
+          (d) => {
+            this._openaiPcm8acc = Buffer.concat([this._openaiPcm8acc, d]);
+          },
+          { onFatal: () => this._handleFfmpegFatal('openai-down') }
+        );
         log('[openai] resample: ffmpeg 8→24 uplink + 24→8 downlink (soxr)');
       } else {
         this._ff8to24 = null;
@@ -1532,7 +1649,11 @@ class VoiceAiCallSession {
      * и каков средний уровень громкости (полезно для понимания, почему OpenAI-VAD молчит). */
     const reportTimer = setInterval(() => {
       const dt = (Date.now() - lastReportT) / 1000;
+      let metricPps = 0;
+      let metricLostSeq = this._rtpLossWindow;
       if (pktCount > 0) {
+        metricPps = Math.round(pktCount / Math.max(1, dt));
+        metricLostSeq = this._rtpLossWindow;
         const rms = Math.round(Math.sqrt(energySum / Math.max(1, bytesIn / 2)));
         log(
           '[rtp/in] pkt=' +
@@ -1540,12 +1661,12 @@ class VoiceAiCallSession {
             ' bytes=' +
             bytesIn +
             ' rate=' +
-            Math.round(pktCount / Math.max(1, dt)) +
+            metricPps +
             'pps' +
             ' avgRMS=' +
             rms +
             ' lost(seq)=' +
-            this._rtpLossWindow +
+            metricLostSeq +
             ' jitterEwma~=' +
             Math.round(this._rtpJitterEwma) +
             'ms'
@@ -1567,6 +1688,23 @@ class VoiceAiCallSession {
             (this._vapiLineBusy ? '1' : '0')
         );
       }
+      if (process.env.METRICS_JSON === '1') {
+        log(
+          '[metrics]',
+          JSON.stringify({
+            t: Date.now(),
+            voiceProvider: this.voiceProvider,
+            rtpInPps: metricPps,
+            rtpLostSeq: metricLostSeq,
+            rtpJitterMs: Math.round(this._rtpJitterEwma * 100) / 100,
+            vapiPlayoutBytes: this.voiceProvider === 'vapi' ? this.outMuLawQueue.length : null,
+            vapiPrebufFrames: this.voiceProvider === 'vapi' ? this._vapiPlayoutPrebufferFrames : null,
+            openaiPcm24Queued: this.ai ? this.outPcm24Queue.length : null,
+            openaiPcm8Acc: this._openaiPcm8acc.length,
+            ffmpegSessionOff: this._sessionFfmpegDisabled
+          })
+        );
+      }
       lastReportT = Date.now();
     }, 2000);
     this._rtpReportTimer = reportTimer;
@@ -1579,14 +1717,9 @@ class VoiceAiCallSession {
       const rtp = parseRtp(msg);
       if (!rtp || rtp.pt !== RTP_PT_PCMU) return;
       const arrNow = Date.now();
-      if (this._rtpLastSeq != null) {
-        const expected = (this._rtpLastSeq + 1) & 0xffff;
-        if (rtp.seq !== expected) {
-          const gap = (rtp.seq - expected + 0x10000) & 0xffff;
-          if (gap > 0 && gap < 0x8000) this._rtpLossWindow += gap;
-        }
-      }
-      this._rtpLastSeq = rtp.seq;
+      const seqGl = rtpSeqGapLoss(this._rtpLastSeq, rtp.seq);
+      this._rtpLossWindow += seqGl.lost;
+      this._rtpLastSeq = seqGl.nextLast;
       if (this._rtpLastArrMs > 0) {
         const dti = arrNow - this._rtpLastArrMs;
         const ej = Math.abs(dti - 20);
@@ -1757,6 +1890,10 @@ class VoiceAiCallSession {
           try {
             if (this.vapiSess) this.vapiSess.aiSpeaking = false;
           } catch (_) {}
+          if (this._vapiMutedAssistantViaControl && this.vapiSess && this.vapiSess.controlUrl) {
+            this._vapiMutedAssistantViaControl = false;
+            void this.vapiSess.postLiveControl({ type: 'control', control: 'unmute-assistant' });
+          }
           debug('[vapi] line idle → uplink to Vapi enabled (half-duplex)');
         }
       }
@@ -1798,9 +1935,30 @@ class VoiceAiCallSession {
       const starved =
         this.outPcm24Queue.length < needBytes && this._openaiPcm8acc.length < 320;
       if (starved) {
+        if (
+          this._ff24to8 &&
+          !this._sessionFfmpegDisabled &&
+          this.outPcm24Queue.length > 0 &&
+          this.outPcm24Queue.length < needBytes
+        ) {
+          this._flushOpenAiPcm24TailToFfmpeg();
+          this._silenceTicks = 0;
+          if (this.ai) this.ai.aiSpeaking = true;
+          const silencePad = Buffer.alloc(FRAME_SAMPLES, 0xff);
+          const pktPad = buildRtpPacket(silencePad, this.rtpSeq, this.rtpTs, this.rtpSsrc);
+          this.rtpSeq = (this.rtpSeq + 1) & 0xffff;
+          this.rtpTs = (this.rtpTs + FRAME_SAMPLES) >>> 0;
+          try {
+            this.rtpSocket.send(pktPad, this.remoteRtp.port, this.remoteRtp.address);
+          } catch (e) {
+            debug('rtp silence send err', e.message);
+          }
+          return;
+        }
         if (this.ai && this.ai.aiSpeaking) {
           this._silenceTicks = (this._silenceTicks || 0) + 1;
           if (this._silenceTicks >= 3) {
+            this._flushOpenAiPcm24TailToFfmpeg();
             this.ai.aiSpeaking = false;
             this._silenceTicks = 0;
             try {
@@ -1834,6 +1992,25 @@ class VoiceAiCallSession {
         this.rtpSocket.send(pkt, this.remoteRtp.port, this.remoteRtp.address);
       } catch (e) {
         debug('rtp silence send err', e.message);
+      }
+      return;
+    }
+
+    if (this.outPcm24Queue.length > 0 && this.outPcm24Queue.length < needBytes) {
+      const pad = Buffer.alloc(needBytes - this.outPcm24Queue.length);
+      const chunk = Buffer.concat([this.outPcm24Queue, pad]);
+      this.outPcm24Queue = Buffer.alloc(0);
+      const pcm8 = downsample24kTo8k(bufferLeToInt16(chunk));
+      const mu = muLawFromPcm16Chunk(pcm8);
+      this._silenceTicks = 0;
+      if (this.ai) this.ai.aiSpeaking = true;
+      const pkt = buildRtpPacket(mu, this.rtpSeq, this.rtpTs, this.rtpSsrc);
+      this.rtpSeq = (this.rtpSeq + 1) & 0xffff;
+      this.rtpTs = (this.rtpTs + FRAME_SAMPLES) >>> 0;
+      try {
+        this.rtpSocket.send(pkt, this.remoteRtp.port, this.remoteRtp.address);
+      } catch (e) {
+        debug('rtp send error', e.message);
       }
       return;
     }

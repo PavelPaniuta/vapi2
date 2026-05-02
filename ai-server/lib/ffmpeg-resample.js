@@ -25,10 +25,15 @@ function probeFfmpeg() {
  * @param {number} inRate
  * @param {number} outRate
  * @param {(chunk: Buffer) => void} onPcmChunk PCM s16le mono arbitrary-sized chunks
+ * @param {{ onFatal?: (info: { code: number|null, signal: NodeJS.Signals|null, stderr: string }) => void }} [options]
  */
 class FfmpegPcmResampler {
-  constructor(inRate, outRate, onPcmChunk) {
+  constructor(inRate, outRate, onPcmChunk, options = {}) {
     this.onPcmChunk = onPcmChunk;
+    this.onFatal =
+      typeof options.onFatal === 'function'
+        ? options.onFatal
+        : null;
     this.destroyed = false;
     const ffmpegBin = getFfmpegBin();
     this.proc = spawn(
@@ -72,12 +77,22 @@ class FfmpegPcmResampler {
       if (!this.destroyed && this.onPcmChunk) this.onPcmChunk(d);
     });
 
-    this.proc.on('close', (code) => {
+    this.proc.on('close', (code, signal) => {
+      if (!this.destroyed && code !== 0 && this.onFatal) {
+        try {
+          this.onFatal({
+            code,
+            signal: signal || null,
+            stderr: stderrBuf.slice(-800)
+          });
+        } catch (_) {}
+      }
       if (!this.destroyed && code !== 0 && stderrBuf) {
         console.error(
           new Date().toISOString(),
           '[ffmpeg-resample] process exit',
           code,
+          signal || '',
           stderrBuf.slice(-500)
         );
       }
@@ -86,6 +101,11 @@ class FfmpegPcmResampler {
     this.proc.on('error', (err) => {
       if (!this.destroyed) {
         console.error(new Date().toISOString(), '[ffmpeg-resample] spawn error', err.message);
+        if (this.onFatal) {
+          try {
+            this.onFatal({ code: null, signal: null, stderr: err.message });
+          } catch (_) {}
+        }
       }
     });
   }
@@ -100,6 +120,7 @@ class FfmpegPcmResampler {
   destroy() {
     this.destroyed = true;
     this.onPcmChunk = null;
+    this.onFatal = null;
     try {
       if (this.proc && this.proc.stdin && !this.proc.stdin.destroyed) this.proc.stdin.end();
     } catch (_) {}
