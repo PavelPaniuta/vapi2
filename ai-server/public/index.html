@@ -156,6 +156,19 @@
           <option value="">Текущий Asterisk (.env / без смены учётки)</option>
         </select>
 
+        <label for="webCallSecret">Токен HTTP API (<code>WEB_CALL_SECRET</code>)</label>
+        <input
+          id="webCallSecret"
+          name="webCallSecret"
+          type="password"
+          autocomplete="off"
+          placeholder="Если в .env задан WEB_CALL_SECRET — вставьте тот же токен"
+        />
+        <p class="hint" style="margin-top:-0.6rem; margin-bottom:0.9rem;">
+          В запрос <code>POST /api/call</code> уходит заголовок <code>Authorization: Bearer …</code> только на время отправки формы.
+          Пусто — если на сервере <code>WEB_CALL_SECRET</code> не задан. После перезагрузки страницы поле снова пустое.
+        </p>
+
         <label for="voiceProvider">Голосовой движок</label>
         <select id="voiceProvider" name="voiceProvider">
           <option value="openai">OpenAI Realtime — промпт и приветствие с этой формы</option>
@@ -165,6 +178,16 @@
           В режиме <strong>Vapi</strong> в линию идёт аудио по WebSocket согласно
           <a href="https://docs.vapi.ai/calls/websocket-transport" target="_blank" rel="noopener" style="color:var(--accent);">доке Vapi</a>.
           Роль и голос настраиваются в дашборде Vapi; ключи — <code>VAPI_PRIVATE_KEY</code> и <code>VAPI_ASSISTANT_ID</code> в <code>.env</code>.
+        </p>
+
+        <label for="callMode">Режим звонка (как в CRM <code>callMode</code>)</label>
+        <select id="callMode" name="callMode">
+          <option value="openai">openai — только OpenAI Realtime</option>
+          <option value="auto">auto — OpenAI, при сбоях/латентности один переход на Vapi</option>
+          <option value="vapi">vapi — только Vapi</option>
+        </select>
+        <p class="hint" style="margin-top:-0.6rem; margin-bottom:0.9rem;">
+          Для <strong>auto</strong> в <code>.env</code> должны быть и <code>OPENAI_API_KEY</code>, и Vapi-ключи + ассистент (fallback).
         </p>
 
         <label for="lang">Язык разговора</label>
@@ -238,6 +261,13 @@
     if (savedVp === 'vapi' || savedVp === 'openai') voiceProviderEl.value = savedVp;
     voiceProviderEl.addEventListener('change', () => {
       localStorage.setItem('lastVoiceProvider', voiceProviderEl.value);
+    });
+
+    const callModeEl = document.getElementById('callMode');
+    const savedCm = localStorage.getItem('lastCallMode') || 'openai';
+    if (savedCm === 'openai' || savedCm === 'auto' || savedCm === 'vapi') callModeEl.value = savedCm;
+    callModeEl.addEventListener('change', () => {
+      localStorage.setItem('lastCallMode', callModeEl.value);
     });
 
     const langEl = document.getElementById('lang');
@@ -315,6 +345,10 @@
     /* Восстанавливаем прошлые промпт/приветствие, чтобы не вводить заново. */
     document.getElementById('prompt').value = localStorage.getItem('lastPrompt') || '';
     document.getElementById('greeting').value = localStorage.getItem('lastGreeting') || '';
+    /* Нельзя хранить WEB_CALL_SECRET в браузере в продакшене — только ручной ввод для dev. */
+    try {
+      localStorage.removeItem('webCallToken');
+    } catch (_) {}
 
     document.getElementById('f').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -323,17 +357,20 @@
       const greeting = document.getElementById('greeting').value.trim();
       const language = (langEl.value || 'ru').trim();
       const voiceProvider = (voiceProviderEl.value || 'openai').trim();
+      const callMode = (callModeEl.value || 'openai').trim();
       btn.disabled = true;
       showStatus('info', 'Отправляю запрос на Asterisk…');
       localStorage.setItem('lastPrompt', prompt);
       localStorage.setItem('lastGreeting', greeting);
       localStorage.setItem('lastLang', language);
       localStorage.setItem('lastVoiceProvider', voiceProvider);
+      localStorage.setItem('lastCallMode', callMode);
 
       try {
         const headers = { 'Content-Type': 'application/json' };
-        const t = localStorage.getItem('webCallToken');
-        if (t) headers['Authorization'] = 'Bearer ' + t;
+        /* Нельзя хранить WEB_CALL_SECRET в браузере в продакшене — Bearer только из поля, без localStorage. */
+        const token = document.getElementById('webCallSecret').value.trim();
+        if (token) headers['Authorization'] = 'Bearer ' + token;
 
         const profileId = document.getElementById('sipProfile').value.trim();
         const payload = {
@@ -341,7 +378,8 @@
           prompt: prompt || undefined,
           greeting: greeting || undefined,
           language,
-          voiceProvider
+          voiceProvider,
+          callMode
         };
         if (profileId) payload.profileId = profileId;
 

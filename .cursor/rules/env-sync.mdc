@@ -1,0 +1,14 @@
+---
+description: Sync .env and .env.example when changing environment variables
+alwaysApply: true
+---
+
+# Environment files (`.env` + `.env.example`)
+
+When you add, rename, remove, or change **comments / defaults / structure** for configuration that lives in environment variables:
+
+1. **Update both** the project root **`.env`** and **`.env.example`** so they stay aligned for this repo (docker-compose uses `.env`; `.env.example` is the template).
+
+2. **Secrets**: In `.env.example` use placeholders (`your_secret_here`, empty value, or obvious fake). In **`.env`**, do **not** replace real API keys/passwords with placeholders when you are only refreshing comments or adding unrelated keys. When **adding a new** variable, add the same key to both files; use a placeholder in `.env.example` and a sensible default or empty line in `.env` if the user must fill it locally.
+
+3. If only one file exists in the change, still mirror the **key name**, **comment block**, and **non-secret default** to the other file unless the user explicitly asked to touch only one file.

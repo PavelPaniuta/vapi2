@@ -30,6 +30,8 @@ services:
     # Переменные SIP/ARI из .env внутри контейнера (не перекрываются случайным системным env Windows).
     env_file:
       - .env
+    environment:
+      ASTERISK_RTP_DEBUG: ${ASTERISK_RTP_DEBUG:-0}
     entrypoint: ["/bin/sh", "/docker-entrypoint.sh"]
     restart: unless-stopped
     networks:
@@ -47,9 +49,11 @@ services:
       ARI_URL: http://asterisk:8088
       ARI_USER: ${ARI_USER:-aiuser}
       ARI_PASSWORD: ${ARI_PASSWORD:-change-this-ari-secret}
-      AI_RTP_HOST: ${AI_RTP_HOST:-ai-server}
+      # RTP/ARI: фиксированный wire 172.28.0.10:AI_RTP_UDP_PORT (без hostname в RTP).
+      AI_RTP_EXTERNAL_IPV4: ${AI_RTP_EXTERNAL_IPV4:-172.28.0.10}
+      AI_RTP_UDP_PORT: ${AI_RTP_UDP_PORT:-12000}
       RTP_PORT_MIN: ${RTP_PORT_MIN:-12000}
-      RTP_PORT_MAX: ${RTP_PORT_MAX:-12100}
+      RTP_PORT_MAX: ${RTP_PORT_MAX:-12000}
       HTTP_PORT: ${HTTP_PORT:-8765}
       OPENAI_REALTIME_MODEL: ${OPENAI_REALTIME_MODEL:-gpt-4o-realtime-preview-2024-12-17}
       OPENAI_VOICE: ${OPENAI_VOICE:-alloy}
@@ -58,7 +62,7 @@ services:
       AI_TRANSCRIBE_LANG: ${AI_TRANSCRIBE_LANG:-ru}
       AI_SYSTEM_PROMPT: ${AI_SYSTEM_PROMPT:-}
       AI_GREETING: ${AI_GREETING:-}
-      AI_ALLOW_BARGE_IN: ${AI_ALLOW_BARGE_IN:-0}
+      AI_ALLOW_BARGE_IN: ${AI_ALLOW_BARGE_IN:-1}
       VAD_THRESHOLD: ${VAD_THRESHOLD:-0.3}
       VAD_SILENCE_MS: ${VAD_SILENCE_MS:-700}
       MIN_SPEECH_RMS: ${MIN_SPEECH_RMS:-350}
@@ -77,6 +81,12 @@ services:
       ZADARMA_FRAGMENT_TEMPLATE: /app/templates/zadarma.fragment.template
       ASTERISK_CONTAINER: vapi2-asterisk
       DATA_DIR: /app/data
+      # realtime (default) — RTP через ai-server + OpenAI/Vapi. voice_pipeline — externalMedia slin16 → voice-pipeline.
+      MEDIA_ENGINE: ${MEDIA_ENGINE:-realtime}
+      PIPELINE_RTP_PORT: ${PIPELINE_RTP_PORT:-4000}
+      PIPELINE_RTP_EXTERNAL_IPV4: ${PIPELINE_RTP_EXTERNAL_IPV4:-172.28.0.11}
+      VOICE_PIPELINE_RTP_PRIME_MS: ${VOICE_PIPELINE_RTP_PRIME_MS:-600}
+      VOICE_PIPELINE_RTP_PRIME_PT: ${VOICE_PIPELINE_RTP_PRIME_PT:-118}
     ports:
       - "${HTTP_PORT:-8765}:${HTTP_PORT:-8765}/tcp"
       - "12000-12100:12000-12100/udp"
@@ -90,8 +100,38 @@ services:
       - asterisk
     restart: unless-stopped
     networks:
-      - voip-net
+      voip-net:
+        ipv4_address: 172.28.0.10
+
+  # RTP (slin16) → STT → LLM+TTS → RTP. Медиа в Asterisk подключается через ARI POST /channels/externalMedia
+  # (в dialplan нет приложения ExternalMedia(); external_host=voice-pipeline:PORT, format=slin16).
+  voice-pipeline:
+    build:
+      context: ./voice-pipeline
+      dockerfile: Dockerfile
+    container_name: vapi2-voice-pipeline
+    env_file:
+      - .env
+    environment:
+      PIPELINE_RTP_PORT: ${PIPELINE_RTP_PORT:-4000}
+      PIPELINE_SAMPLE_RATE: ${PIPELINE_SAMPLE_RATE:-16000}
+      PIPELINE_STT_LANG: ${PIPELINE_STT_LANG:-ru}
+      PIPELINE_LLM_MODEL: ${PIPELINE_LLM_MODEL:-gpt-4o-mini}
+      PIPELINE_TTS_MODEL: ${PIPELINE_TTS_MODEL:-tts-1}
+      PIPELINE_TTS_VOICE: ${PIPELINE_TTS_VOICE:-}
+      DENOISE_ENGINE: ${DENOISE_ENGINE:-none}
+      DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
+      DEEPGRAM_MODEL: ${DEEPGRAM_MODEL:-nova-2}
+    ports:
+      - "${PIPELINE_RTP_PORT:-4000}:${PIPELINE_RTP_PORT:-4000}/udp"
+    restart: unless-stopped
+    networks:
+      voip-net:
+        ipv4_address: 172.28.0.11
 
 networks:
   voip-net:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16

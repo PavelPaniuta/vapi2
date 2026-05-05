@@ -1,0 +1,19 @@
+{
+  "name": "vapi2-voice-pipeline",
+  "version": "0.1.0",
+  "private": true,
+  "description": "RTP slin16 → denoise (optional) → STT → LLM → TTS → RTP",
+  "main": "server.js",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@deepgram/sdk": "^3.11.1",
+    "dotenv": "^16.4.5",
+    "openai": "^4.77.0"
+  }
+}

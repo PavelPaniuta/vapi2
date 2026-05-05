@@ -46,6 +46,10 @@ direct_media=no
 rtp_symmetric=yes
 force_rport=yes
 rewrite_contact=yes
+; Симметричный RTP через received: полезно за NAT к провайдеру (SDP / m=audio).
+media_use_received_transport=yes
+; Force packetization time (ptime) to avoid mismatched RTP packet sizes between legs
+use_ptime=yes
 timers=yes
 100rel=yes
 
