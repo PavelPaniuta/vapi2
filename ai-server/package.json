@@ -5,7 +5,7 @@
   "main": "server.js",
   "type": "commonjs",
   "scripts": {
-    "test": "node --test test/rtp-seq.test.js test/simple-ns.test.js"
+    "test": "node --test test/rtp-seq.test.js test/simple-ns.test.js test/inbound-rms-vad.test.js test/audio-stabilizer.test.js test/uplink-audit.test.js"
   },
   "engines": {
     "node": ">=20"

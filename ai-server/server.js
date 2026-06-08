@@ -22,6 +22,10 @@ const ariClient = require('ari-client');
 const { FfmpegPcmResampler, probeFfmpeg } = require('./lib/ffmpeg-resample');
 const { rtpSeqGapLoss } = require('./lib/rtp-seq');
 const { createSimpleNoiseSuppressorState, simpleNoiseSuppressFrame } = require('./lib/simple-ns');
+const { DeterministicOpenAiPipe } = require('./lib/deterministic-pipe');
+const { InboundRmsVad } = require('./lib/inbound-rms-vad');
+const { createAudioStabilizer } = require('./lib/audio-stabilizer');
+const { createUplinkAudit, logUplinkAuditReport } = require('./lib/uplink-audit');
 
 const STASIS_APP = 'voice-ai';
 
@@ -527,6 +531,8 @@ const ARI_EXTERNAL_MEDIA_IS_ULAW = ARI_EXTERNAL_MEDIA_FORMAT === 'ulaw' || ARI_E
 /** 20 ms frame sizes for ARI externalMedia RTP. */
 const ARI_RTP_FRAME_BYTES = ARI_EXTERNAL_MEDIA_IS_ULAW ? 160 : 640;
 const ARI_RTP_TS_STEP = ARI_EXTERNAL_MEDIA_IS_ULAW ? 160 : 320;
+/** 20 ms slin16 @ 16 kHz (alias used in RTP validation / playout). */
+const SLIN16_RTP_FRAME_BYTES = 640;
 
 /**
  * UnicastRTP (ARI externalMedia) нередко не начинает слать RTP на external_host,
@@ -686,21 +692,19 @@ class OpenAiRealtimeSession {
     /** (role: 'user'|'assistant', text: string) — для post-call scoring. */
     this.onDialogTurn = null;
     this.onSpeechStarted = null;
+    /** (latencyMs) — после response.cancelled при barge-in. */
+    this.onBargeCancelAck = null;
     /** Сколько байт PCM16/24k уже выдала OpenAI (для логов). */
     this.audioBytesOut = 0;
     /** Активен ли сейчас response (мы что-то сказали, ответ не закрыт). Для barge-in/cancel. */
     this.responseInProgress = false;
     /** ID активного response — нужен для корректного response.cancel без ошибок. */
     this.activeResponseId = null;
-    /**
-     * AI «говорит» в линию = генерация активна. На время речи AI входящий микрофонный
-     * трафик НЕ шлём в OpenAI: телефонная линия даёт echo, и модель «слышит сама себя»,
-     * что приводит к нерелевантным ответам и постоянным «Извините, я вас не понимаю».
-     * Стандартный подход для телефонной телефонии (half-duplex).
-     */
+    /** Control-plane: ответ/аудио в полёте (не используется для gating uplink). */
     this.aiSpeaking = false;
-    /** Если true — полный дуплекс: микрофон в OpenAI всегда; при речи абонента — cancel + сброс очереди TTS. Выкл.: AI_ALLOW_BARGE_IN=0. */
-    this.allowBargeIn = process.env.AI_ALLOW_BARGE_IN !== '0';
+    /** Control-plane only: перебивание по inbound RMS (не блокирует uplink). Выкл.: BARGE_IN=0 или AI_ALLOW_BARGE_IN=0. */
+    this.bargeInEnabled =
+      process.env.BARGE_IN !== '0' && process.env.AI_ALLOW_BARGE_IN !== '0';
     /** Колбэк: VAD сказал «началась речь». Сетится из VoiceAiCallSession. */
     this.onSpeechStopped = null;
     /** Байт pcm16 @24k, реально отправленных в input_audio_buffer.append с последнего clear. */
@@ -831,9 +835,7 @@ class OpenAiRealtimeSession {
       log('[openai] skip requestResponse: isGenerating (ждём завершения ответа или cancel)');
       return;
     }
-    /* При barge-in speech_stopped часто приходит до response.cancelled/done — иначе commit
-     * никогда не уходит и модель «слышит» только приветствие. */
-    if (this.responseInProgress && !this.allowBargeIn) return;
+    /* После barge-in speech_stopped может прийти до response.cancelled — commit всё равно разрешён. */
     if (this._awaitingResponseCreatedAfterUserCommit) {
       log('[openai] skip requestResponse: awaiting response.created after user commit');
       return;
@@ -856,6 +858,7 @@ class OpenAiRealtimeSession {
     this._awaitingResponseCreatedAfterUserCommit = true;
     try {
       this.ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }));
+      if (this._uplinkAudit) this._uplinkAudit.noteCommitSent();
       audioDbg('[AI-WS-OUT] input_audio_buffer.commit sent bytesSinceClear=', this.inputAudioBytesSinceClear);
     } catch (e) {
       this._pendingResponseCreate = null;
@@ -884,6 +887,7 @@ class OpenAiRealtimeSession {
       if (msg.type === 'error') {
         const code = msg.error && msg.error.code;
         if (code === 'input_audio_buffer_commit_empty') {
+          if (this._uplinkAudit) this._uplinkAudit.noteCommitEmpty();
           log('[openai] commit rejected (buffer empty on server) — cancel pending response.create');
           this._pendingResponseCreate = null;
           this._awaitingResponseCreatedAfterUserCommit = false;
@@ -973,6 +977,7 @@ class OpenAiRealtimeSession {
          * к ответу (в т.ч. эхо приветствия в телефонной линии). */
         try {
           this.ws.send(JSON.stringify({ type: 'input_audio_buffer.clear' }));
+          if (this._uplinkAudit) this._uplinkAudit.noteClearSent();
         } catch (_) {}
         this.inputAudioBytesSinceClear = 0;
         debug('[openai] response.created id=' + this.activeResponseId);
@@ -1005,6 +1010,13 @@ class OpenAiRealtimeSession {
         this.aiSpeaking = false;
         this._awaitingResponseCreatedAfterUserCommit = false;
         this._responseCreateKind = null;
+        if (typeof this.onBargeCancelAck === 'function') {
+          try {
+            this.onBargeCancelAck();
+          } catch (e) {
+            debug('onBargeCancelAck err', e.message);
+          }
+        }
         return;
       }
       if (msg.type === 'response.failed') {
@@ -1065,18 +1077,21 @@ class OpenAiRealtimeSession {
         this._latencySpeechStartMs = Date.now();
         this._clearFollowUpSilenceTimer();
         this.lastUserTranscript = '';
+        if (this._uplinkAudit) this._uplinkAudit.noteSpeechStarted();
         log('[openai] VAD: caller speech started');
         audioDbg('[AI-WS-IN] input_audio_buffer.speech_started');
         if (this.onSpeechStarted) this.onSpeechStarted();
         return;
       }
       if (msg.type === 'input_audio_buffer.speech_stopped') {
+        if (this._uplinkAudit) this._uplinkAudit.noteSpeechStopped();
         log('[openai] VAD: caller speech stopped');
         audioDbg('[AI-WS-IN] input_audio_buffer.speech_stopped');
         if (this.onSpeechStopped) this.onSpeechStopped();
         return;
       }
       if (msg.type === 'input_audio_buffer.committed') {
+        if (this._uplinkAudit) this._uplinkAudit.noteCommitted();
         debug('[openai] input audio committed');
         audioDbg('[AI-WS-IN] input_audio_buffer.committed');
         if (this._pendingResponseCreate) {
@@ -1216,8 +1231,10 @@ class OpenAiRealtimeSession {
       try {
         this.ws.send(JSON.stringify(evt));
         this.inputAudioBytesSinceClear += chunk.length;
+        if (this._uplinkAudit) this._uplinkAudit.noteWsAppendSent(chunk.length, chunk);
         if (audioDebugEnabled()) this._audioDbgAppendWindow += chunk.length;
       } catch (e) {
+        if (this._uplinkAudit) this._uplinkAudit.noteAppendError();
         debug('ws send append failed', e.message);
         break;
       }
@@ -1229,32 +1246,36 @@ class OpenAiRealtimeSession {
       const b = Buffer.from(buf24k);
       let sum = 0;
       for (const x of this.preReadyMic) sum += x.length;
-      if (sum + b.length <= PREBUFFER_MAX) this.preReadyMic.push(b);
+      if (sum + b.length <= PREBUFFER_MAX) {
+        this.preReadyMic.push(b);
+        if (this._uplinkAudit) this._uplinkAudit.notePrebufPush(b.length);
+      }
       return;
     }
-    /* HALF-DUPLEX: пока AI говорит — не шлём микрофонный звук, иначе телефонное эхо
-     * возвращается в OpenAI и вызывает «Извините, я не понял», «You» и т.п. галлюцинации.
-     * Если включён barge-in — слушаем абонента всегда (и используем response.cancel). */
-    if (this.aiSpeaking && !this.allowBargeIn) return;
     this.feedPcm16Audio(buf24k);
   }
 
+  /** @returns {boolean} true если response.cancel отправлен */
   cancelResponse() {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
     this._pendingResponseCreate = null;
     this._awaitingResponseCreatedAfterUserCommit = false;
-    if (!this.responseInProgress && !this.activeResponseId) return;
+    if (!this.responseInProgress && !this.activeResponseId && !this.isGenerating) return false;
     try {
       const payload = { type: 'response.cancel' };
       if (this.activeResponseId) payload.response_id = this.activeResponseId;
       this.ws.send(JSON.stringify(payload));
-    } catch (_) {}
+    } catch (_) {
+      return false;
+    }
     if (process.env.OPENAI_CLEAR_INPUT_ON_SPEECH_START === '1') {
       try {
         this.ws.send(JSON.stringify({ type: 'input_audio_buffer.clear' }));
+        if (this._uplinkAudit) this._uplinkAudit.noteClearSent();
       } catch (_) {}
       this.inputAudioBytesSinceClear = 0;
     }
+    return true;
   }
 
   close() {
@@ -1452,7 +1473,7 @@ class VapiWsVoiceSession {
     this._pcmRxBuf = Buffer.alloc(0);
     /** Пока идёт воспроизведение ответа Vapi в нашу сторону (half-duplex с линией). */
     this.aiSpeaking = false;
-    this.allowBargeIn = false;
+    this.bargeInEnabled = false;
     /** @type {null | ((buf: Buffer) => void)} */
     this.onOutboundMuLaw = null;
     /** @type {null | ((pcm: Int16Array) => void)} PCM 8 kHz до кодирования на WS */
@@ -1817,8 +1838,13 @@ class VoiceAiCallSession {
     this.metricsFallbackCount = 0;
     /** Post-call scoring: реплики user/assistant (OpenAI transcripts + эвристика Vapi JSON). */
     this._dialogTurns = [];
-    /** Перебивания: speech_started, пока в линию шла речь AI. */
+    /** Перебивания по inbound RMS VAD. */
     this._bargeInCount = 0;
+    this._inboundRmsVad = null;
+    this._bargeInPending = false;
+    this._bargeTriggerAt = 0;
+    this._bargeSpeechStartAt = 0;
+    this._bargeCancelSentAt = 0;
     /** Время создания сессии (≈ длительность звонка для метрик). */
     this._callStartedAt = Date.now();
     /** Эффективный system prompt (для post-call scoring / prompt-tuning). */
@@ -1849,7 +1875,7 @@ class VoiceAiCallSession {
 
     this.ai = null;
 
-    this.outPcm24Queue = Buffer.alloc(0);
+    this._deterministicPipe = null;
     this.rtTimer = null;
     this._rtpInterval = null;
 
@@ -1870,6 +1896,8 @@ class VoiceAiCallSession {
     this._speechSegStartedAt = 0;
 
     this._telephonyDsp = createTelephonyDspState();
+    this._audioStab = createAudioStabilizer();
+    this._uplinkAudit = createUplinkAudit();
 
     /** Адаптивный jitter buffer: границы в кадрах по 20 ms (60–120 ms типично 3–6). */
     this._vapiJitterMinFrames = Math.max(0, Math.min(15, Number(process.env.VAPI_JITTER_MIN_FRAMES || 3)));
@@ -1898,12 +1926,6 @@ class VoiceAiCallSession {
 
     this.rtTimerActive = false;
     this._rtpNextDeadline = 0;
-    /** OpenAI: RTP 16 kHz → WS 24 kHz (ffmpeg+soxr или JS). */
-    this._ff16to24 = null;
-    this._openaiUpAccum = Buffer.alloc(0);
-    /** OpenAI: WS 24 kHz → RTP 16 kHz slin16. */
-    this._ff24to16 = null;
-    this._openaiPcm16RtpAcc = Buffer.alloc(0);
     /** Payload type slin16 с первого входящего RTP (исходящий RTP использует тот же PT). */
     this._rtpSlinRxPt = null;
     this._rtpSlinTxPt = Number(process.env.EXTERNAL_MEDIA_RTP_PT || 118) & 0x7f;
@@ -2044,16 +2066,18 @@ class VoiceAiCallSession {
   }
 
   _humanizeHasOpenAiVoicePending() {
-    if (this._ff24to16 && !this._sessionFfmpegDisabled) {
-      try {
-        this._pumpOpenAiFfmpegDown();
-      } catch (_) {}
+    if (this._deterministicPipe) {
+      const m = this._deterministicPipe.getMetrics();
+      return m.jbFrames > 0 || m.acc24Bytes > 0;
     }
-    return (
-      this._openaiPcm16RtpAcc.length >= (ARI_EXTERNAL_MEDIA_IS_ULAW ? 320 : SLIN16_RTP_FRAME_BYTES) ||
-      this.outPcm24Queue.length >= OPENAI_WS_FRAME_BYTES ||
-      this.outPcm24Queue.length > 0
-    );
+    return false;
+  }
+
+  _handleFfmpegFatal(tag) {
+    if (this._sessionFfmpegDisabled) return;
+    this._sessionFfmpegDisabled = true;
+    log('[audio] ffmpeg failed (' + tag + ') → JS resampling for rest of call');
+    if (this.vapiSess) this.vapiSess._destroyWireResamplers();
   }
 
   _humanizeArmPrespeechOnFirstAudio(wasEmpty) {
@@ -2134,6 +2158,141 @@ class VoiceAiCallSession {
     }
   }
 
+  _createInboundRmsVad() {
+    const debounce = Math.max(
+      150,
+      Math.min(300, Number(process.env.BARGE_IN_DEBOUNCE_MS || process.env.BARGE_DEBOUNCE_MS || 200))
+    );
+    return new InboundRmsVad({
+      rmsThreshold: Number(process.env.BARGE_IN_RMS || process.env.VAPI_BARGE_RMS || 550),
+      debounceMs: debounce,
+      silenceMs: Number(process.env.BARGE_IN_SILENCE_MS || process.env.VAD_SILENCE_MS || 700),
+      hardMinFrames: Number(process.env.BARGE_HARD_MIN_FRAMES || 1)
+    });
+  }
+
+  /** Assistant audible in line or WS (control plane only). */
+  _isAiAudible() {
+    if (!this.ai) return false;
+    if (this.ai.responseInProgress || this.ai.aiSpeaking || this.ai.isGenerating) return true;
+    if (!this._deterministicPipe) return false;
+    const m = this._deterministicPipe.getMetrics();
+    return m.jbFrames > 0 || m.acc24Bytes > 0 || m.downAccumBytes > 0;
+  }
+
+  _openAiBargeIn(reason, triggerAt, rms, speechStartAt) {
+    if (!this.ai || !this.ai.bargeInEnabled) return;
+    if (this._bargeInPending) return;
+    this._bargeInPending = true;
+    this._bargeTriggerAt = triggerAt;
+    this._bargeSpeechStartAt = speechStartAt || triggerAt;
+    this._bargeCancelSentAt = performance.now();
+    this.ai.wasInterrupted = true;
+    this._bargeInCount = (this._bargeInCount || 0) + 1;
+    if (this._deterministicPipe) this._deterministicPipe.clearJitter();
+    const sent = this.ai.cancelResponse();
+    log(
+      '[barge-in] trigger reason=',
+      reason,
+      'rms=',
+      Math.round(rms),
+      'speech_start_ts=',
+      this._bargeSpeechStartAt,
+      'trigger_ts=',
+      this._bargeTriggerAt,
+      'cancel_sent=',
+      sent ? '1' : '0'
+    );
+    if (!sent) {
+      this._bargeInPending = false;
+      this._bargeCancelSentAt = 0;
+    }
+  }
+
+  _onBargeCancelAck() {
+    if (!this._bargeCancelSentAt) return;
+    const latencyMs = Math.round(performance.now() - this._bargeCancelSentAt);
+    log(
+      '[barge-in] cancel_ack cancel_latency_ms=',
+      latencyMs,
+      'trigger_ts=',
+      this._bargeTriggerAt,
+      'speech_start_ts=',
+      this._bargeSpeechStartAt
+    );
+    this._bargeInPending = false;
+    this._bargeCancelSentAt = 0;
+  }
+
+  _onInboundSpeechStart(ev) {
+    if (!this.ai) return;
+    this._earlyResponseSent = false;
+    this._speechSegSqSum = 0;
+    this._speechSegSamples = 0;
+    this._speechSegStartedAt = ev.speechStartAt || ev.at;
+    log(
+      '[vad/inbound] speech_start rms=',
+      Math.round(ev.rms),
+      'ts=',
+      this._speechSegStartedAt
+    );
+  }
+
+  _onInboundSpeechStop(ev) {
+    if (!this.ai) return;
+    if (this._earlyResponseSent) {
+      log('[turn] speech_stop: ранний ответ уже отправлен — без второго requestResponse');
+      this._speechSegSqSum = 0;
+      this._speechSegSamples = 0;
+      this._speechSegStartedAt = 0;
+      this._earlyResponseSent = false;
+      return;
+    }
+    const samples = this._speechSegSamples;
+    const startAt = this._speechSegStartedAt || ev.speechStartAt || 0;
+    const dur = startAt ? ev.at - startAt : 0;
+    const rms = samples > 0 ? Math.round(Math.sqrt(this._speechSegSqSum / samples)) : 0;
+    this._speechSegSqSum = 0;
+    this._speechSegSamples = 0;
+    this._speechSegStartedAt = 0;
+    log('[vad/inbound] speech_stop duration_ms=', dur, 'rms=', rms);
+    if (dur < this._minSpeechMs || rms < this._minSpeechRms) {
+      log('[turn] skip (noise/echo, dur<' + this._minSpeechMs + 'ms or rms<' + this._minSpeechRms + ')');
+      try {
+        this.ai.ws &&
+          this.ai.ws.readyState === 1 &&
+          this.ai.ws.send(JSON.stringify({ type: 'input_audio_buffer.clear' }));
+      } catch (_) {}
+      this.ai.inputAudioBytesSinceClear = 0;
+      return;
+    }
+    log('[turn] meaningful speech → request AI response');
+    this.ai.requestResponse();
+  }
+
+  _processInboundRmsVad(pcm16k, segSum) {
+    if (!this._inboundRmsVad || this.voiceProvider === 'vapi') return;
+    const now = Date.now();
+    const aiAudible = this._isAiAudible();
+    const { events } = this._inboundRmsVad.processFrame(pcm16k, now, aiAudible);
+    for (const ev of events) {
+      if (ev.type === 'barge_hard') {
+        this._openAiBargeIn('hard', ev.at, ev.rms, ev.speechStartAt);
+      } else if (ev.type === 'speech_start') {
+        this._onInboundSpeechStart(ev);
+      } else if (ev.type === 'speech_stop') {
+        this._onInboundSpeechStop(ev);
+      }
+    }
+    if (this._inboundRmsVad.isSpeechActive()) {
+      this._speechSegSqSum += segSum;
+      this._speechSegSamples += pcm16k.length;
+      if (!this._speechSegStartedAt) {
+        this._speechSegStartedAt = this._inboundRmsVad.getSpeechStartAt();
+      }
+    }
+  }
+
   /** Ранний ответ: достаточно времени речи + RMS + байт в буфере OpenAI (см. EARLY_RESPONSE_MS, MIN_SPEECH_MS). */
   _maybeEarlyOpenAiUserTurn() {
     if (!this.ai || this._earlyResponseSent || !this._speechSegStartedAt) return;
@@ -2185,42 +2344,67 @@ class VoiceAiCallSession {
     }
   }
 
-  _handleFfmpegFatal(tag) {
-    if (this._sessionFfmpegDisabled) return;
-    this._sessionFfmpegDisabled = true;
-    log('[audio] ffmpeg failed (' + tag + ') → JS resampling 16↔24 kHz for rest of call');
-    try {
-      if (this._ff16to24) this._ff16to24.destroy();
-    } catch (_) {}
-    this._ff16to24 = null;
-    this._openaiUpAccum = Buffer.alloc(0);
-    try {
-      if (this._ff24to16) this._ff24to16.destroy();
-    } catch (_) {}
-    this._ff24to16 = null;
-    this._openaiPcm16RtpAcc = Buffer.alloc(0);
-    if (this.vapiSess) this.vapiSess._destroyWireResamplers();
+  _createDeterministicOpenAiPipe() {
+    const self = this;
+    const jitterMax = Math.max(2, Math.min(3, Number(process.env.PIPE_JITTER_MAX_FRAMES || 3)));
+    return new DeterministicOpenAiPipe({
+      useFfmpeg: USE_FFMPEG_RESAMPLE && !this._sessionFfmpegDisabled,
+      jitterMaxFrames: jitterMax,
+      plcMinFrames: Number(process.env.AUDIO_STAB_PLC_MIN_FRAMES || 2),
+      plcGain: Number(process.env.AUDIO_STAB_PLC_GAIN || 0.55),
+      softRepeat640: self._audioStab
+        ? (buf) => self._audioStab.softRepeat640(buf)
+        : null,
+      onWsAppend960: (buf960) => {
+        if (self._uplinkAudit) self._uplinkAudit.noteResample24(buf960);
+        if (self.ai) self.ai.appendPcm16Audio(buf960);
+      },
+      onFatal: (which) => {
+        if (self._sessionFfmpegDisabled) return;
+        self._sessionFfmpegDisabled = true;
+        log('[pipe] ffmpeg failed (' + which + ') → JS resample for rest of call');
+        if (self._deterministicPipe) {
+          self._deterministicPipe.destroy();
+          self._deterministicPipe = self._createDeterministicOpenAiPipe();
+          if (self.rtTimerActive && self.voiceProvider !== 'vapi') {
+            self._deterministicPipe.startPlayout((payload, wasSilence, wasPlc) => {
+              self._sendRtpSlin16Frame(payload, wasSilence, wasPlc);
+            });
+          }
+        }
+        if (self.vapiSess) self.vapiSess._destroyWireResamplers();
+      },
+      resample16to24Js: (payload640) => {
+        const pcm16k = bufferLeToInt16(payload640);
+        return int16ToBufferLE(upsample16kTo24k(pcm16k));
+      },
+      resample24to16Js: (frame960) => {
+        return int16ToBufferLE(downsample24kTo16k(bufferLeToInt16(frame960)));
+      }
+    });
   }
 
-  _pumpOpenAiFfmpegDown() {
-    if (!this._ff24to16) return;
-    while (this.outPcm24Queue.length >= OPENAI_WS_FRAME_BYTES) {
-      const chunk = this.outPcm24Queue.subarray(0, OPENAI_WS_FRAME_BYTES);
-      this.outPcm24Queue = Buffer.from(this.outPcm24Queue.subarray(OPENAI_WS_FRAME_BYTES));
-      this._ff24to16.write(Buffer.from(chunk));
+  _sendRtpSlin16Frame(payload640, wasSilence, wasPlc) {
+    if (!this.remoteRtp || !this.rtpSocket) return;
+    let out640 = payload640;
+    if (this._audioStab && !wasSilence) {
+      const pcm = bufferLeToInt16(payload640);
+      this._audioStab.processDownlink(pcm);
+      out640 = int16ToBufferLE(pcm);
     }
-  }
-
-  /** Дописать нулями до 20 ms @24k и скормить ffmpeg (хвост ответа модели). */
-  _flushOpenAiPcm24TailToFfmpeg() {
-    if (!this._ff24to16 || this._sessionFfmpegDisabled) return;
-    const needBytes = OPENAI_WS_FRAME_BYTES;
-    const len = this.outPcm24Queue.length;
-    if (len <= 0 || len >= needBytes) return;
-    const pad = Buffer.alloc(needBytes - len);
-    const chunk = Buffer.concat([this.outPcm24Queue, pad]);
-    this.outPcm24Queue = Buffer.alloc(0);
-    this._ff24to16.write(chunk);
+    const txPt = this._rtpSlinTxPt & 0x7f;
+    const pkt = buildRtpPacketWithPt(out640, this.rtpSeq, this.rtpTs, this.rtpSsrc, txPt);
+    this.rtpSeq = (this.rtpSeq + 1) & 0xffff;
+    this.rtpTs = (this.rtpTs + ARI_RTP_TS_STEP) >>> 0;
+    try {
+      this.rtpSocket.send(pkt, this.remoteRtp.port, this.remoteRtp.address);
+      if (audioDebugEnabled() && !wasSilence) {
+        this._dbgRtpOutPkts = (this._dbgRtpOutPkts || 0) + 1;
+        this._dbgRtpOutBytes = (this._dbgRtpOutBytes || 0) + pkt.length;
+      }
+    } catch (e) {
+      debug('rtp send error', e.message);
+    }
   }
 
   _beginRtpSchedule() {
@@ -2240,7 +2424,15 @@ class VoiceAiCallSession {
       return;
     }
 
-    // slin16: legacy deadline-based scheduler.
+    /* OpenAI: timestamp-paced playout via deterministic pipe (no legacy queues). */
+    if (this.voiceProvider !== 'vapi' && this._deterministicPipe) {
+      this._deterministicPipe.startPlayout((payload, wasSilence, wasPlc) => {
+        this._sendRtpSlin16Frame(payload, wasSilence, wasPlc);
+      });
+      return;
+    }
+
+    // Vapi slin16: legacy deadline-based scheduler.
     this._rtpNextDeadline = performance.now() + 20;
     const tick = () => {
       if (!this.rtTimerActive) return;
@@ -2278,21 +2470,14 @@ class VoiceAiCallSession {
       return Buffer.alloc(FRAME, 0xff);
     }
 
-    // OpenAI: input buffer is slin16@16k (20ms = 320 samples * 2 bytes = 640 bytes).
-    // For ulaw RTP we consume 20ms@16k (320 bytes? actually 320 samples => 640 bytes),
-    // then downsample to 8k and encode to μ-law (160 bytes).
-    if (this._ff24to16) {
-      try {
-        this._pumpOpenAiFfmpegDown();
-      } catch (_) {}
-    }
-    const needBytes16k = 640;
-    if (this._openaiPcm16RtpAcc.length >= needBytes16k) {
-      const slin16 = this._openaiPcm16RtpAcc.subarray(0, needBytes16k);
-      this._openaiPcm16RtpAcc = Buffer.from(this._openaiPcm16RtpAcc.subarray(needBytes16k));
-      const pcm16k = bufferLeToInt16(slin16);
-      const pcm8k = downsample16kTo8k(pcm16k);
-      return muLawFromPcm16Chunk(pcm8k);
+    /* OpenAI + ulaw: drain deterministic jitter (slin16 playout not started in ulaw mode). */
+    if (this._deterministicPipe) {
+      const slin16 = this._deterministicPipe.jitter.popFrame();
+      if (slin16) {
+        const pcm16k = bufferLeToInt16(slin16);
+        const pcm8k = downsample16kTo8k(pcm16k);
+        return muLawFromPcm16Chunk(pcm8k);
+      }
     }
     return Buffer.alloc(FRAME, 0xff);
   }
@@ -2536,19 +2721,11 @@ class VoiceAiCallSession {
         }
       } catch (_) {}
       this.ai = null;
-      this.outPcm24Queue = Buffer.alloc(0);
+      if (this._deterministicPipe) {
+        this._deterministicPipe.destroy();
+        this._deterministicPipe = null;
+      }
       this.outMuLawQueue = Buffer.alloc(0);
-      this._openaiPcm16RtpAcc = Buffer.alloc(0);
-      this._humanizeReset();
-      try {
-        if (this._ff16to24) this._ff16to24.destroy();
-      } catch (_) {}
-      this._ff16to24 = null;
-      this._openaiUpAccum = Buffer.alloc(0);
-      try {
-        if (this._ff24to16) this._ff24to16.destroy();
-      } catch (_) {}
-      this._ff24to16 = null;
       await this._attachVapiPipelineAndConnect();
       this.voiceProvider = 'vapi';
       this._vapiFallbackDone = true;
@@ -2818,6 +2995,7 @@ class VoiceAiCallSession {
         greeting: greetingInstr,
         language: langProfile.code
       });
+      this.ai._uplinkAudit = this._uplinkAudit;
 
       if (this.callMode === 'auto') {
         this.ai.onFirstAudioLatencyMs = (ms) => {
@@ -2838,117 +3016,47 @@ class VoiceAiCallSession {
 
       this.ai.onDialogTurn = (role, text) => this._appendDialogTurn(role, text);
 
+      this._deterministicPipe = this._createDeterministicOpenAiPipe();
+      this._inboundRmsVad = this._createInboundRmsVad();
+      if (this._audioStab && this._audioStab.enabled) {
+        log(
+          '[audio-stab] AGC+gate uplink/downlink, PLC min_frames=',
+          Number(process.env.AUDIO_STAB_PLC_MIN_FRAMES || 2),
+          'target_rms=',
+          Number(process.env.AUDIO_STAB_TARGET_RMS || 3200)
+        );
+      }
+      log(
+        '[pipe] deterministic OpenAI audio: RTP slin16 16k ↔ WS pcm16 24k, jitter max',
+        Math.max(2, Math.min(3, Number(process.env.PIPE_JITTER_MAX_FRAMES || 3))),
+        'frames'
+      );
+      log(
+        '[barge-in] inbound RMS VAD rms≥',
+        Number(process.env.BARGE_IN_RMS || process.env.VAPI_BARGE_RMS || 550),
+        'debounce_ms=',
+        Math.max(150, Math.min(300, Number(process.env.BARGE_IN_DEBOUNCE_MS || 200))),
+        'hard_min_frames=',
+        Number(process.env.BARGE_HARD_MIN_FRAMES || 1),
+        'enabled=',
+        this.ai.bargeInEnabled ? '1' : '0'
+      );
+
       this.ai.onAudioDelta = (pcmBuf) => {
         if (this.recOut) this.recOut.write(pcmBuf);
-        const wasEmpty = this.outPcm24Queue.length === 0;
-        this.outPcm24Queue = Buffer.concat([this.outPcm24Queue, pcmBuf]);
-        if (humanizeVoiceEnabled()) this._humanizeArmPrespeechOnFirstAudio(wasEmpty);
+        if (this._deterministicPipe) this._deterministicPipe.pushWsDelta(pcmBuf);
       };
 
+      /* OpenAI server VAD — только лог; barge-in и turn detection на inbound RMS. */
       this.ai.onSpeechStarted = () => {
-        if (!this.ai) return;
-        this._humanizeReset();
-        this._earlyResponseSent = false;
-        this._speechSegSqSum = 0;
-        this._speechSegSamples = 0;
-        this._speechSegStartedAt = Date.now();
-
-        this.outPcm24Queue = Buffer.alloc(0);
-        this._openaiPcm16RtpAcc = Buffer.alloc(0);
-        if (this._ff24to16) {
-          try {
-            this._ff24to16.destroy();
-          } catch (_) {}
-          this._ff24to16 = null;
-        }
-        if (USE_FFMPEG_RESAMPLE && !this._sessionFfmpegDisabled) {
-          this._ff24to16 = new FfmpegPcmResampler(
-            24000,
-            16000,
-            (d) => {
-              this._openaiPcm16RtpAcc = Buffer.concat([this._openaiPcm16RtpAcc, d]);
-            },
-            { onFatal: () => this._handleFfmpegFatal('openai-down') }
-          );
-        }
-        const aiAudible =
-          this.ai.aiSpeaking ||
-          (this.outPcm24Queue && this.outPcm24Queue.length > 0) ||
-          (this._openaiPcm16RtpAcc && this._openaiPcm16RtpAcc.length >= SLIN16_RTP_FRAME_BYTES);
-        if (aiAudible) {
-          this.ai.wasInterrupted = true;
-          this._bargeInCount = (this._bargeInCount || 0) + 1;
-          debug('[dialog] interrupt during AI playout → next response.create gets react hint');
-        }
-        this.ai.cancelResponse();
-        this.ai.aiSpeaking = false;
-        log('[barge-in] speech_started → flush playout + response.cancel (+ optional input clear)');
+        audioDbg('[openai] server VAD speech_started (ignored — inbound RMS VAD)');
       };
-
       this.ai.onSpeechStopped = () => {
-        if (!this.ai) return;
-        if (this._earlyResponseSent) {
-          log('[turn] speech_stopped: ранний ответ уже отправлен — без второго requestResponse');
-          this._speechSegSqSum = 0;
-          this._speechSegSamples = 0;
-          this._speechSegStartedAt = 0;
-          this._earlyResponseSent = false;
-          return;
-        }
-        const samples = this._speechSegSamples;
-        const dur = this._speechSegStartedAt ? Date.now() - this._speechSegStartedAt : 0;
-        const rms = samples > 0 ? Math.round(Math.sqrt(this._speechSegSqSum / samples)) : 0;
-        this._speechSegSqSum = 0;
-        this._speechSegSamples = 0;
-        this._speechSegStartedAt = 0;
-        log('[turn] segment duration=' + dur + 'ms rms=' + rms);
-        if (dur < this._minSpeechMs || rms < this._minSpeechRms) {
-          log('[turn] skip (noise/echo, dur<' + this._minSpeechMs + 'ms or rms<' + this._minSpeechRms + ')');
-          try {
-            this.ai.ws &&
-              this.ai.ws.readyState === 1 &&
-              this.ai.ws.send(JSON.stringify({ type: 'input_audio_buffer.clear' }));
-          } catch (_) {}
-          this.ai.inputAudioBytesSinceClear = 0;
-          return;
-        }
-        log('[turn] meaningful speech → request AI response');
-        this.ai.requestResponse();
+        audioDbg('[openai] server VAD speech_stopped (ignored — inbound RMS VAD)');
       };
+      this.ai.onBargeCancelAck = () => this._onBargeCancelAck();
 
       this.ai.onError = () => {};
-
-      if (USE_FFMPEG_RESAMPLE && !this._sessionFfmpegDisabled) {
-        this._openaiUpAccum = Buffer.alloc(0);
-        this._ff16to24 = new FfmpegPcmResampler(
-          16000,
-          24000,
-          (d) => {
-            this._openaiUpAccum = Buffer.concat([this._openaiUpAccum, d]);
-            while (this._openaiUpAccum.length >= OPENAI_WS_FRAME_BYTES && this.ai) {
-              const c = this._openaiUpAccum.subarray(0, OPENAI_WS_FRAME_BYTES);
-              this._openaiUpAccum = Buffer.from(this._openaiUpAccum.subarray(OPENAI_WS_FRAME_BYTES));
-              this.ai.appendPcm16Audio(Buffer.from(c));
-            }
-          },
-          { onFatal: () => this._handleFfmpegFatal('openai-up') }
-        );
-        this._openaiPcm16RtpAcc = Buffer.alloc(0);
-        this._ff24to16 = new FfmpegPcmResampler(
-          24000,
-          16000,
-          (d) => {
-            this._openaiPcm16RtpAcc = Buffer.concat([this._openaiPcm16RtpAcc, d]);
-          },
-          { onFatal: () => this._handleFfmpegFatal('openai-down') }
-        );
-        log('[openai] resample: ffmpeg 16→24 uplink + 24→16 downlink (soxr), RTP slin16 16 kHz');
-      } else {
-        this._ff16to24 = null;
-        this._openaiUpAccum = Buffer.alloc(0);
-        this._ff24to16 = null;
-        this._openaiPcm16RtpAcc = Buffer.alloc(0);
-      }
     }
 
     /* Как voice_pipeline: outbound без answer() часто даёт rx=0 на UnicastRTP (медиа не в bridge). */
@@ -3202,6 +3310,60 @@ class VoiceAiCallSession {
             (this._vapiLineBusy ? '1' : '0')
         );
       }
+      if (this._deterministicPipe) {
+        const pm = this._deterministicPipe.getMetrics();
+        const pipeDt = Math.max(1, dt);
+        log(
+          '[pipe] rtp_in_pps=',
+          Math.round(pm.inPkts / pipeDt),
+          'rtp_out_pps=',
+          Math.round(pm.outPkts / pipeDt),
+          'jb_frames=',
+          pm.jbFrames,
+          'acc24=',
+          pm.acc24Bytes,
+          'down_acc=',
+          pm.downAccumBytes,
+          'plc_ticks=',
+          pm.plcTicks,
+          'dropout_ticks=',
+          pm.dropoutTicks,
+          'latency_ms_est=',
+          pm.latencyMsEst != null ? pm.latencyMsEst : '-'
+        );
+        if (pm.dropoutTicks > 0 && this._audioStab) {
+          for (let i = 0; i < pm.dropoutTicks; i++) this._audioStab.noteDropout();
+        }
+        this._deterministicPipe.resetMetricsWindow();
+      }
+      if (this._audioStab && this._audioStab.enabled) {
+        const sm = this._audioStab.getMetrics();
+        log(
+          '[audio-stab] ul_silence_ratio=',
+          sm.ulSilenceRatio,
+          'dl_silence_ratio=',
+          sm.dlSilenceRatio,
+          'clip_in=',
+          sm.clipIn,
+          'clip_out=',
+          sm.clipOut,
+          'plc=',
+          sm.plcRepeats,
+          'dropouts=',
+          sm.dropouts
+        );
+        this._audioStab.resetMetricsWindow();
+      }
+      if (this._uplinkAudit && this.ai) {
+        const auditReport = this._uplinkAudit.buildReport(dt, {
+          bytesSinceClear: this.ai.inputAudioBytesSinceClear,
+          pendingIn24k: this.ai.pendingIn24k ? this.ai.pendingIn24k.length : 0,
+          openaiReady: this.ai.ready,
+          wsOpen: !!(this.ai.ws && this.ai.ws.readyState === 1)
+        });
+        log(logUplinkAuditReport(auditReport));
+        this._uplinkAudit.resetWindow();
+      }
       if (process.env.METRICS_JSON === '1') {
         log(
           '[metrics]',
@@ -3216,8 +3378,8 @@ class VoiceAiCallSession {
             rtpJitterMs: Math.round(this._rtpJitterEwma * 100) / 100,
             vapiPlayoutBytes: this.voiceProvider === 'vapi' ? this.outMuLawQueue.length : null,
             vapiPrebufFrames: this.voiceProvider === 'vapi' ? this._vapiPlayoutPrebufferFrames : null,
-            openaiPcm24Queued: this.ai ? this.outPcm24Queue.length : null,
-            openaiPcm16RtpAcc: this._openaiPcm16RtpAcc.length,
+            pipeJbFrames: this._deterministicPipe ? this._deterministicPipe.getMetrics().jbFrames : null,
+            pipeAcc24Bytes: this._deterministicPipe ? this._deterministicPipe.getMetrics().acc24Bytes : null,
             ffmpegSessionOff: this._sessionFfmpegDisabled
           })
         );
@@ -3247,8 +3409,6 @@ class VoiceAiCallSession {
           snapLost,
           'slinPT=',
           this._rtpSlinRxPt != null ? this._rtpSlinRxPt : 'unset',
-          'outPcm24Queue=',
-          this.outPcm24Queue ? this.outPcm24Queue.length : 0,
           'openaiReady=',
           !!(this.ai && this.ai.ready),
           'voiceProv=',
@@ -3435,13 +3595,7 @@ class VoiceAiCallSession {
         energySum += sq;
         segSum += sq;
       }
-      /* Накапливаем энергию сегмента речи пока VAD «активен». При half-duplex не копим во время
-       * TTS в линию (эхо). При barge-in — копим всегда, иначе речь во время хвоста TTS даёт rms=0 → [turn] skip. */
-      const blockRmsForEcho = this.ai && this.ai.aiSpeaking && !this.ai.allowBargeIn;
-      if (this._speechSegStartedAt && !blockRmsForEcho) {
-        this._speechSegSqSum += segSum;
-        this._speechSegSamples += view.length;
-      }
+      this._processInboundRmsVad(view, segSum);
 
       if (this.recIn) this.recIn.write(Buffer.from(rtp.payload));
 
@@ -3455,13 +3609,15 @@ class VoiceAiCallSession {
         }
         return;
       }
-      if (this.ai) {
-        if (this._ff16to24) {
-          this._ff16to24.write(int16ToBufferLE(pcm16k));
-        } else {
-          const pcm24 = upsample16kTo24k(pcm16k);
-          this.ai.appendPcm16Audio(int16ToBufferLE(pcm24));
+      if (this.ai && this._deterministicPipe) {
+        const frameNow = Date.now();
+        if (this._uplinkAudit) this._uplinkAudit.noteRtpIn(view, frameNow);
+        if (this._audioStab && this._audioStab.enabled) {
+          const stab = this._audioStab.processUplink(view);
+          if (this._uplinkAudit) this._uplinkAudit.noteAfterStab(view, stab.gated);
         }
+        const slin640 = ARI_EXTERNAL_MEDIA_IS_ULAW ? int16ToBufferLE(pcm16k) : int16ToBufferLE(view);
+        this._deterministicPipe.pushRtpSlin16(slin640);
         this._maybeEarlyOpenAiUserTurn();
       }
     };
@@ -3507,6 +3663,9 @@ class VoiceAiCallSession {
     // ULaw mode uses its own strict 20ms interval tick.
     if (ARI_EXTERNAL_MEDIA_IS_ULAW) return;
     if (!this.remoteRtp || !this.rtpSocket) return;
+
+    /* OpenAI slin16: timestamp-paced playout in DeterministicOpenAiPipe. */
+    if (this.voiceProvider !== 'vapi' && this._deterministicPipe) return;
 
     const txPt = this._rtpSlinTxPt & 0x7f;
 
@@ -3628,146 +3787,6 @@ class VoiceAiCallSession {
       }
       return;
     }
-
-    /* ─── OpenAI: PCM 24 kHz (WS) → slin16 16 kHz RTP ─── */
-    const needWsBytes = OPENAI_WS_FRAME_BYTES;
-
-    if (
-      this.ai &&
-      humanizeVoiceEnabled() &&
-      this._humanizeOpenAiSilenceOrRepeatTick(txPt)
-    ) {
-      return;
-    }
-
-      if (this._ff24to16) {
-      this._pumpOpenAiFfmpegDown();
-
-      if (this._openaiPcm16RtpAcc.length >= (ARI_EXTERNAL_MEDIA_IS_ULAW ? 320 : SLIN16_RTP_FRAME_BYTES)) {
-        this._silenceTicks = 0;
-        if (this.ai) this.ai.aiSpeaking = true;
-        const need = ARI_EXTERNAL_MEDIA_IS_ULAW ? 320 : SLIN16_RTP_FRAME_BYTES;
-        const slin = this._openaiPcm16RtpAcc.subarray(0, need);
-        this._openaiPcm16RtpAcc = Buffer.from(this._openaiPcm16RtpAcc.subarray(need));
-        this._humanizeSendVoiceSlin16(slin, txPt, false);
-        return;
-      }
-
-      const starved =
-        this.outPcm24Queue.length < needWsBytes &&
-        this._openaiPcm16RtpAcc.length < (ARI_EXTERNAL_MEDIA_IS_ULAW ? 320 : SLIN16_RTP_FRAME_BYTES);
-      if (starved) {
-        if (
-          this._ff24to16 &&
-          !this._sessionFfmpegDisabled &&
-          this.outPcm24Queue.length > 0 &&
-          this.outPcm24Queue.length < needWsBytes
-        ) {
-          this._flushOpenAiPcm24TailToFfmpeg();
-          this._silenceTicks = 0;
-          if (this.ai) this.ai.aiSpeaking = true;
-          const silencePad = Buffer.alloc(
-            ARI_EXTERNAL_MEDIA_IS_ULAW ? 160 : SLIN16_RTP_FRAME_BYTES,
-            ARI_EXTERNAL_MEDIA_IS_ULAW ? 0xff : 0
-          );
-          const pktPad = buildRtpPacketWithPt(silencePad, this.rtpSeq, this.rtpTs, this.rtpSsrc, txPt);
-          this.rtpSeq = (this.rtpSeq + 1) & 0xffff;
-          this.rtpTs = (this.rtpTs + ARI_RTP_TS_STEP) >>> 0;
-          try {
-            this.rtpSocket.send(pktPad, this.remoteRtp.port, this.remoteRtp.address);
-          } catch (e) {
-            debug('rtp silence send err', e.message);
-          }
-          return;
-        }
-        if (this.ai && this.ai.aiSpeaking) {
-          this._silenceTicks = (this._silenceTicks || 0) + 1;
-          if (this._silenceTicks >= 3) {
-            this._flushOpenAiPcm24TailToFfmpeg();
-            this.ai.aiSpeaking = false;
-            this._silenceTicks = 0;
-            if (!this.ai.responseInProgress) this._humanizeReset();
-            else this._humanizePrespeechUntilMs = null;
-            debug('[ai] finished speaking (RTP) → listening to caller');
-          }
-        }
-        const silence = Buffer.alloc(
-          ARI_EXTERNAL_MEDIA_IS_ULAW ? 160 : SLIN16_RTP_FRAME_BYTES,
-          ARI_EXTERNAL_MEDIA_IS_ULAW ? 0xff : 0
-        );
-        const pkt = buildRtpPacketWithPt(silence, this.rtpSeq, this.rtpTs, this.rtpSsrc, txPt);
-        this.rtpSeq = (this.rtpSeq + 1) & 0xffff;
-        this.rtpTs = (this.rtpTs + ARI_RTP_TS_STEP) >>> 0;
-        try {
-          this.rtpSocket.send(pkt, this.remoteRtp.port, this.remoteRtp.address);
-        } catch (e) {
-          debug('rtp silence send err', e.message);
-        }
-        return;
-      }
-
-      this._silenceTicks = 0;
-      if (this.ai) this.ai.aiSpeaking = true;
-      const silence = Buffer.alloc(
-        ARI_EXTERNAL_MEDIA_IS_ULAW ? 160 : SLIN16_RTP_FRAME_BYTES,
-        ARI_EXTERNAL_MEDIA_IS_ULAW ? 0xff : 0
-      );
-      const pkt = buildRtpPacketWithPt(silence, this.rtpSeq, this.rtpTs, this.rtpSsrc, txPt);
-      this.rtpSeq = (this.rtpSeq + 1) & 0xffff;
-      this.rtpTs = (this.rtpTs + ARI_RTP_TS_STEP) >>> 0;
-      try {
-        this.rtpSocket.send(pkt, this.remoteRtp.port, this.remoteRtp.address);
-      } catch (e) {
-        debug('rtp silence send err', e.message);
-      }
-      return;
-    }
-
-    if (this.outPcm24Queue.length > 0 && this.outPcm24Queue.length < needWsBytes) {
-      const pad = Buffer.alloc(needWsBytes - this.outPcm24Queue.length);
-      const chunk = Buffer.concat([this.outPcm24Queue, pad]);
-      this.outPcm24Queue = Buffer.alloc(0);
-      const pcm16le = int16ToBufferLE(downsample24kTo16k(bufferLeToInt16(chunk)));
-      this._silenceTicks = 0;
-      if (this.ai) this.ai.aiSpeaking = true;
-      this._humanizeSendVoiceSlin16(pcm16le, txPt, false);
-      return;
-    }
-
-    if (this.outPcm24Queue.length < needWsBytes) {
-      if (this.ai && this.ai.aiSpeaking) {
-        this._silenceTicks = (this._silenceTicks || 0) + 1;
-        if (this._silenceTicks >= 3) {
-          this.ai.aiSpeaking = false;
-          this._silenceTicks = 0;
-          if (!this.ai.responseInProgress) this._humanizeReset();
-          else this._humanizePrespeechUntilMs = null;
-          debug('[ai] finished speaking (RTP) → listening to caller');
-        }
-      }
-      const silence = Buffer.alloc(
-        ARI_EXTERNAL_MEDIA_IS_ULAW ? 160 : SLIN16_RTP_FRAME_BYTES,
-        ARI_EXTERNAL_MEDIA_IS_ULAW ? 0xff : 0
-      );
-      const pkt = buildRtpPacketWithPt(silence, this.rtpSeq, this.rtpTs, this.rtpSsrc, txPt);
-      this.rtpSeq = (this.rtpSeq + 1) & 0xffff;
-      this.rtpTs = (this.rtpTs + ARI_RTP_TS_STEP) >>> 0;
-      try {
-        this.rtpSocket.send(pkt, this.remoteRtp.port, this.remoteRtp.address);
-      } catch (e) {
-        debug('rtp silence send err', e.message);
-      }
-      return;
-    }
-    this._silenceTicks = 0;
-    if (this.ai) this.ai.aiSpeaking = true;
-
-    const chunk24 = this.outPcm24Queue.subarray(0, needWsBytes);
-    this.outPcm24Queue = Buffer.from(this.outPcm24Queue.subarray(needWsBytes));
-
-    const pcm16le = int16ToBufferLE(downsample24kTo16k(bufferLeToInt16(chunk24)));
-
-    this._humanizeSendVoiceSlin16(pcm16le, txPt, false);
   }
 
   async destroy(reason) {
@@ -3788,17 +3807,9 @@ class VoiceAiCallSession {
       } catch (_) {}
       this.rtTimer = null;
     }
-    if (this._ff16to24) {
-      try {
-        this._ff16to24.destroy();
-      } catch (_) {}
-      this._ff16to24 = null;
-    }
-    if (this._ff24to16) {
-      try {
-        this._ff24to16.destroy();
-      } catch (_) {}
-      this._ff24to16 = null;
+    if (this._deterministicPipe) {
+      this._deterministicPipe.destroy();
+      this._deterministicPipe = null;
     }
     if (this._rtpReportTimer) clearInterval(this._rtpReportTimer);
     if (this.ai) this.ai.close();
